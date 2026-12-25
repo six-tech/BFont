@@ -1,0 +1,77 @@
+/// Frozen shared contract types for `bfont` (do not break downstream signatures).
+namespace bfont
+
+/// Glyph index within a single SFNT font face.
+@derive(Copy, std.Eq, std.Show)
+pub struct GlyphId {
+    pub id: u16
+}
+
+/// Font posture classification extracted from `OS/2` and `head`.
+@derive(Copy, std.Eq, std.Show)
+pub enum FontStyle {
+    Normal
+    Italic
+    Oblique
+}
+
+/// Vector outline drawing command in font or scaled coordinates.
+@derive(Copy, std.Eq, std.Show)
+pub enum PathOp {
+    MoveTo { x: f32, y: f32 }
+    LineTo { x: f32, y: f32 }
+    QuadTo { cx: f32, cy: f32, x: f32, y: f32 }
+    CubicTo { c1x: f32, c1y: f32, c2x: f32, c2y: f32, x: f32, y: f32 }
+    Close
+}
+
+/// Axis-aligned bounding box in font or user units.
+@derive(Copy, std.Eq, std.Show)
+pub struct BBox {
+    pub min_x: f32
+    pub min_y: f32
+    pub max_x: f32
+    pub max_y: f32
+}
+
+/// Typed failure modes for font decoding, SFNT parsing, and outline extraction.
+@derive(std.Eq, std.Show)
+pub enum FontError {
+    InvalidFormat { msg: str }
+    TableOverflow { declared: u64, limit: u64 }
+    RatioExceeded { declared: u64, compressed: u64 }
+    DecompressFailed { msg: str }
+    InvalidFaceIndex { index: u32, count: u32 }
+    MissingTable { tag: str }
+    InvalidGlyph { glyph: u16, msg: str }
+}
+
+/// Extracted OpenType/TrueType metadata for one face inside an SFNT or `.ttc` collection.
+@derive(std.Eq, std.Show)
+pub struct FontMetadata {
+    pub family: str
+    pub subfamily: str
+    pub typographic_family: Option<str>
+    pub typographic_subfamily: Option<str>
+    pub weight: u16
+    pub style: FontStyle
+    pub units_per_em: u16
+    pub ascent: i16
+    pub descent: i16
+    pub line_gap: i16
+    pub x_height: Option<i16>
+    pub cap_height: Option<i16>
+    pub num_glyphs: u16
+    pub face_index: u32
+    pub face_count: u32
+}
+
+/// Extracted vector outline and horizontal metrics for a single glyph.
+@derive(std.Eq, std.Show)
+pub struct GlyphOutline {
+    pub glyph_id: GlyphId
+    pub ops: Vec<PathOp>
+    pub bbox: Option<BBox>
+    pub advance_width: u16
+    pub lsb: i16
+}

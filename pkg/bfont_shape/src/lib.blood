@@ -1,0 +1,5 @@
+/// Pure-Blood OpenType and AAT shaping package (`bfont_shape`).
+namespace bfont_shape
+
+/// Package semantic version.
+pub const VERSION: str = "0.1.0"

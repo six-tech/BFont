@@ -1,0 +1,9 @@
+/// Pure-Blood OpenType and AAT text shaping engine (`caps: []`, safe Blood, zero FFI).
+/// Adapted from MIT-licensed `jpowersdev/bloodbuzz` with direct structured glyph output.
+Package {
+    name: "bfont_shape"
+    version: "0.1.0"
+    caps: []
+    test_caps: [.Fs, .Env, .Stdio, .Clock]
+    deps: []
+}

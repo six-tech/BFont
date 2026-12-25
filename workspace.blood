@@ -1,0 +1,8 @@
+/// BFont — pure-Blood OpenType/TrueType/WOFF/WOFF2 font loader, shaper, vector outlines, and math bridge.
+Workspace {
+    members: [
+        "pkg/bfont_shape"
+        "pkg/bfont"
+    ]
+    toolchain: "0.0.22"
+}

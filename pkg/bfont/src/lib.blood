@@ -1,0 +1,8 @@
+/// Pure-Blood font loader, shaper facade, vector outliner, and TeX math bridge (`bfont`).
+namespace bfont
+
+/// Package semantic version.
+pub const VERSION: str = "0.1.0"
+
+/// Maximum uncompressed table payload allowed across a WOFF/WOFF2 font (128 MiB).
+pub const MAX_WOFF_TABLES: u64 = 134_217_728
