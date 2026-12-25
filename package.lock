@@ -22,8 +22,9 @@ Lock {
       name: "woff"
       url: "https://github.com/adonm/blood-woff.git"
       version: "0.1.0"
-      commit: "a5b95cecb4bca4eb07c23c631095463c92a81317"
-      hash: "blake3:561dcee9da16b071140ca4b51ced9ac886c007e1361feb4b0bb5fea548660149"
+      ref: "refs/tags/v0.1.1"
+      commit: "8804da8ac4093503d212a10dbe6d3867795e429d"
+      hash: "blake3:cabab00f29c6bc41c5f9ea0ca47eac17cad9be2407030da7bbd9d389b5806e26"
       deps: ["brotli"]
     }
   ]

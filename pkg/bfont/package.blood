@@ -1,12 +1,12 @@
 /// Pure-Blood OpenType/TrueType/WOFF/WOFF2 font loader, vector outlines, FontDatabase, and TeX math bridge.
 Package {
     name: "bfont"
-    version: "0.1.0"
+    version: "0.1.1"
     caps: []
     test_caps: [.Fs, .Env, .Stdio, .Clock]
     deps: [
         Dep { name: "bfont_shape" }
-        Dep { name: "woff", source: .Git { url: "https://github.com/adonm/blood-woff.git", rev: "a5b95cecb4bca4eb07c23c631095463c92a81317" } }
+        Dep { name: "woff", source: .Git { url: "https://github.com/adonm/blood-woff.git", tag: "v0.1.1" } }
         Dep { name: "math.tex", source: .Blood }
     ]
 }
