@@ -1,0 +1,943 @@
+/// SFNT and OpenType Collection (`.ttc`) parser, metadata tables (`name`, `head`, `hhea`,
+/// `OS/2`, `maxp`, `hmtx`, `cmap` 4/12, `loca`, `post`), and exact curve bounding-box utilities.
+namespace bfont
+
+/// Maximum number of faces accepted inside a `.ttc` collection.
+pub const MAX_TTC_FACES: u32 = 1024
+
+/// Maximum number of SFNT tables accepted per face.
+pub const MAX_SFNT_TABLES: u64 = 256
+
+/// Four-byte OpenType table tag constants.
+pub const TAG_HEAD: u32 = 0x6865_6164u32
+pub const TAG_HHEA: u32 = 0x6868_6561u32
+pub const TAG_MAXP: u32 = 0x6D61_7870u32
+pub const TAG_HMTX: u32 = 0x686D_7478u32
+pub const TAG_NAME: u32 = 0x6E61_6D65u32
+pub const TAG_OS2: u32 = 0x4F53_2F32u32
+pub const TAG_CMAP: u32 = 0x636D_6170u32
+pub const TAG_LOCA: u32 = 0x6C6F_6361u32
+pub const TAG_GLYF: u32 = 0x676C_7966u32
+pub const TAG_POST: u32 = 0x706F_7374u32
+pub const TAG_CFF: u32 = 0x4346_4620u32
+pub const TAG_CFF2: u32 = 0x4346_4632u32
+pub const TAG_MATH: u32 = 0x4D41_5448u32
+
+/// Byte range of one SFNT table within a font file buffer.
+@derive(Copy, std.Eq, std.Show)
+pub struct TableRange {
+    pub tag: u32
+    pub offset: u32
+    pub length: u32
+}
+
+/// Parsed OpenType `head` table metrics.
+@derive(Copy, std.Eq, std.Show)
+pub struct HeadTable {
+    pub units_per_em: u16
+    pub x_min: i16
+    pub y_min: i16
+    pub x_max: i16
+    pub y_max: i16
+    pub mac_style: u16
+    pub index_to_loc_format: i16
+}
+
+/// Parsed OpenType `hhea` table metrics.
+@derive(Copy, std.Eq, std.Show)
+pub struct HheaTable {
+    pub ascent: i16
+    pub descent: i16
+    pub line_gap: i16
+    pub num_hmetrics: u16
+}
+
+/// Parsed OpenType `OS/2` table metrics.
+@derive(Copy, std.Eq, std.Show)
+pub struct Os2Table {
+    pub weight_class: u16
+    pub fs_selection: u16
+    pub x_height: Option<i16>
+    pub cap_height: Option<i16>
+}
+
+/// Parsed OpenType `post` table metrics.
+@derive(Copy, std.Eq, std.Show)
+pub struct PostTable {
+    pub italic_angle_fixed: i32
+    pub underline_position: i16
+    pub underline_thickness: i16
+    pub is_fixed_pitch: bool
+}
+
+/// Horizontal metrics for one glyph from `hmtx`.
+@derive(Copy, std.Eq, std.Show)
+pub struct HorizontalMetrics {
+    pub advance_width: u16
+    pub lsb: i16
+}
+
+/// Sorted Unicode range entry from `cmap` format 4 or format 12.
+@derive(Copy, std.Eq, std.Show)
+pub struct CmapEntry {
+    pub start_cp: u32
+    pub end_cp: u32
+    pub start_gid: u16
+}
+
+/// Owned parsed SFNT face (decoded from `.ttf`, `.otf`, `.ttc`, `.woff`, or `.woff2`).
+pub struct FontFace {
+    pub data: Vec<u8>
+    pub face_index: u32
+    pub metadata: FontMetadata
+    pub head: HeadTable
+    pub hhea: HheaTable
+    pub post: Option<PostTable>
+    pub hmtx_range: Option<TableRange>
+    pub loca_range: Option<TableRange>
+    pub glyf_range: Option<TableRange>
+    pub cff_range: Option<TableRange>
+    pub cff2_range: Option<TableRange>
+    pub math_range: Option<TableRange>
+    priv cmap12: Vec<CmapEntry>
+    priv cmap4: Vec<CmapEntry>
+}
+
+/// Constructs a 4-byte OpenType table tag from four ASCII bytes.
+pub fn tag_from_bytes(a: u8, b: u8, c: u8, d: u8) -> u32 {
+    (a.to_u32() << 24) | (b.to_u32() << 16) | (c.to_u32() << 8) | d.to_u32()
+}
+
+priv fn sfnt_u16_be(data: [u8], at: u64) -> u16 fails { FontError } {
+    if at > data.len() || data.len() - at < 2 {
+        fail FontError.InvalidFormat { msg: "truncated u16 in SFNT table" }
+    }
+    std.bytes.load_u16_be(data, at)
+}
+
+priv fn sfnt_i16_be(data: [u8], at: u64) -> i16 fails { FontError } {
+    let raw = sfnt_u16_be(data, at)?
+    if raw >= 32768 {
+        (raw.to_i32() - 65536).to_i16()
+    } else {
+        raw.to_i16()
+    }
+}
+
+priv fn sfnt_u32_be(data: [u8], at: u64) -> u32 fails { FontError } {
+    if at > data.len() || data.len() - at < 4 {
+        fail FontError.InvalidFormat { msg: "truncated u32 in SFNT table" }
+    }
+    std.bytes.load_u32_be(data, at)
+}
+
+priv fn sfnt_i32_be(data: [u8], at: u64) -> i32 fails { FontError } {
+    let raw = sfnt_u32_be(data, at)?
+    raw.to_i32()
+}
+
+priv fn is_single_sfnt_magic(sig: u32) -> bool {
+    sig == 0x0001_0000u32
+        || sig == 0x4F54_544Fu32
+        || sig == 0x7472_7565u32
+        || sig == 0x7479_7031u32
+}
+
+/// Returns the number of font faces stored in raw SFNT or `.ttc` bytes (1 for single fonts).
+pub fn face_count(data: [u8]) -> u32 fails { FontError } {
+    if data.len() < 12 {
+        fail FontError.InvalidFormat { msg: "font buffer shorter than 12-byte header" }
+    }
+    let sig = sfnt_u32_be(data, 0)?
+    if sig == 0x7474_6366u32 {
+        let count = sfnt_u32_be(data, 8)?
+        if count == 0 || count > MAX_TTC_FACES {
+            fail FontError.InvalidFormat { msg: "invalid TTC face count" }
+        }
+        let needed = 12u64 + count.to_u64() * 4
+        if needed > data.len() {
+            fail FontError.InvalidFormat { msg: "truncated TTC offset table" }
+        }
+        return count
+    }
+    if is_single_sfnt_magic(sig) {
+        return 1
+    }
+    fail FontError.InvalidFormat { msg: "invalid SFNT/TTC magic" }
+}
+
+/// Returns the byte offset of the SFNT table directory for `face_index` in raw SFNT or `.ttc` bytes.
+pub fn face_offset(data: [u8], face_index: u32) -> u64 fails { FontError } {
+    let count = face_count(data)?
+    if face_index >= count {
+        fail FontError.InvalidFaceIndex { index: face_index, count }
+    }
+    let sig = sfnt_u32_be(data, 0)?
+    if sig == 0x7474_6366u32 {
+        let off = sfnt_u32_be(data, 12 + face_index.to_u64() * 4)?.to_u64()
+        if off > data.len() || data.len() - off < 12 {
+            fail FontError.InvalidFormat { msg: "TTC face offset out of bounds" }
+        }
+        let face_sig = sfnt_u32_be(data, off)?
+        if !is_single_sfnt_magic(face_sig) {
+            fail FontError.InvalidFormat { msg: "invalid SFNT signature inside TTC face" }
+        }
+        return off
+    }
+    0
+}
+
+/// Locates an SFNT table by 4-byte `tag` in `face_index`.
+pub fn find_table_range(data: [u8], face_index: u32, tag: u32) -> Option<TableRange> fails { FontError } {
+    let base = face_offset(data, face_index)?
+    let num_tables = sfnt_u16_be(data, base + 4)?.to_u64()
+    if num_tables == 0 || num_tables > MAX_SFNT_TABLES {
+        fail FontError.InvalidFormat { msg: "invalid SFNT table count" }
+    }
+    let dir_end = base + 12 + num_tables * 16
+    if dir_end > data.len() {
+        fail FontError.InvalidFormat { msg: "truncated SFNT table directory" }
+    }
+    for i in 0..num_tables {
+        let rec = base + 12 + i * 16
+        let rec_tag = sfnt_u32_be(data, rec)?
+        if rec_tag == tag {
+            let off = sfnt_u32_be(data, rec + 8)?
+            let len = sfnt_u32_be(data, rec + 12)?
+            let end = off.to_u64() + len.to_u64()
+            if end > data.len() {
+                fail FontError.InvalidFormat { msg: "SFNT table extends past end of file" }
+            }
+            return .Some(TableRange { tag: rec_tag, offset: off, length: len })
+        }
+    }
+    .None
+}
+
+/// Locates a required SFNT table or fails with `FontError.MissingTable`.
+pub fn require_table_range(data: [u8], face_index: u32, tag: u32, tag_name: str) -> TableRange fails { FontError } {
+    match find_table_range(data, face_index, tag)? {
+        .Some(r) => r
+        .None => fail FontError.MissingTable { tag: tag_name.clone() }
+    }
+}
+
+priv fn push_utf8_scalar(mut out: std.bytes.Bytes, cp: u32) {
+    if cp < 0x80 {
+        out.push_byte(cp.to_u8())
+    } else if cp < 0x800 {
+        out.push_byte((0xC0u32 | (cp >> 6)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3F)).to_u8())
+    } else if cp < 0x10000 {
+        out.push_byte((0xE0u32 | (cp >> 12)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3F)).to_u8())
+    } else if cp <= 0x10FFFF {
+        out.push_byte((0xF0u32 | (cp >> 18)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 12) & 0x3F)).to_u8())
+        out.push_byte((0x80u32 | ((cp >> 6) & 0x3F)).to_u8())
+        out.push_byte((0x80u32 | (cp & 0x3F)).to_u8())
+    }
+}
+
+/// Decodes UTF-16BE bytes into UTF-8 `str` (handling surrogate pairs cleanly).
+priv fn decode_utf16_be(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len())
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        let u = std.bytes.load_u16_be(raw, i).to_u32()
+        i += 2
+        if u >= 0xD800 && u <= 0xDBFF && i + 1 < raw.len() {
+            let lo = std.bytes.load_u16_be(raw, i).to_u32()
+            if lo >= 0xDC00 && lo <= 0xDFFF {
+                i += 2
+                let cp = 0x10000u32 + ((u - 0xD800) << 10) + (lo - 0xDC00)
+                push_utf8_scalar(mut out, cp)
+                continue
+            }
+        }
+        if u >= 0xD800 && u <= 0xDFFF {
+            push_utf8_scalar(mut out, 0xFFFDu32)
+        } else {
+            push_utf8_scalar(mut out, u)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+/// MacRoman upper table (0x80..=0xFF) to Unicode scalar values.
+const MAC_ROMAN_HIGH: [u32; 128] = [
+    0x00C4, 0x00C5, 0x00C7, 0x00C9, 0x00D1, 0x00D6, 0x00DC, 0x00E1,
+    0x00E0, 0x00E2, 0x00E4, 0x00E3, 0x00E5, 0x00E7, 0x00E9, 0x00E8,
+    0x00EA, 0x00EB, 0x00ED, 0x00EC, 0x00EE, 0x00EF, 0x00F1, 0x00F3,
+    0x00F2, 0x00F4, 0x00F6, 0x00F5, 0x00FA, 0x00F9, 0x00FB, 0x00FC,
+    0x2020, 0x00B0, 0x00A2, 0x00A3, 0x00A7, 0x2022, 0x00B6, 0x00DF,
+    0x00AE, 0x00A9, 0x2122, 0x00B4, 0x00A8, 0x2260, 0x00C6, 0x00D8,
+    0x221E, 0x00B1, 0x2264, 0x2265, 0x00A5, 0x00B5, 0x2202, 0x2211,
+    0x220F, 0x03C0, 0x222B, 0x00AA, 0x00BA, 0x03A9, 0x00E6, 0x00F8,
+    0x00BF, 0x00A1, 0x00AC, 0x221A, 0x0192, 0x2248, 0x2206, 0x00AB,
+    0x00BB, 0x2026, 0x00A0, 0x00C0, 0x00C3, 0x00D5, 0x0152, 0x0153,
+    0x2013, 0x2014, 0x201C, 0x201D, 0x2018, 0x2019, 0x00F7, 0x25CA,
+    0x00FF, 0x0178, 0x2044, 0x20AC, 0x2039, 0x203A, 0xFB01, 0xFB02,
+    0x2021, 0x00B7, 0x201A, 0x201E, 0x2030, 0x00C2, 0x00CA, 0x00C1,
+    0x00CB, 0x00C8, 0x00CD, 0x00CE, 0x00CF, 0x00CC, 0x00D3, 0x00D4,
+    0xF8FF, 0x00D2, 0x00DA, 0x00DB, 0x00D9, 0x0131, 0x02C6, 0x02DC,
+    0x00AF, 0x02D8, 0x02D9, 0x02DA, 0x00B8, 0x02DD, 0x02DB, 0x02C7,
+]
+
+/// Decodes MacRoman bytes (platform 1, encoding 0) into UTF-8 `str`.
+priv fn decode_mac_roman(raw: [u8]) -> str {
+    let out = std.bytes.Bytes.with_capacity(raw.len() + 8)
+    for b in raw {
+        if b < 0x80u8 {
+            out.push_byte(b)
+        } else {
+            let cp = MAC_ROMAN_HIGH[(b - 0x80u8).to_u64()]
+            push_utf8_scalar(mut out, cp)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn name_record_rank(platform: u16, encoding: u16, lang: u16) -> i32 {
+    if platform == 3 && (encoding == 1 || encoding == 10 || encoding == 0) {
+        if lang == 0x0409 { return 50 }
+        return 40
+    }
+    if platform == 0 {
+        return 30
+    }
+    if platform == 1 && encoding == 0 {
+        if lang == 0 { return 20 }
+        return 10
+    }
+    -1
+}
+
+/// Reads a single name entry (`name_id`: 1=family, 2=subfamily, 16=typographic family,
+/// 17=typographic subfamily) from the SFNT `name` table, preferring Windows/Unicode UTF-16BE
+/// and falling back to MacRoman (platform 1).
+pub fn read_name_id(data: [u8], face_index: u32, name_id: u16) -> Option<str> fails { FontError } {
+    let .Some(r) = find_table_range(data, face_index, TAG_NAME)? else { return .None }
+    let base = r.offset.to_u64()
+    let tlen = r.length.to_u64()
+    if tlen < 6 { return .None }
+    let count = sfnt_u16_be(data, base + 2)?.to_u64()
+    let str_off = sfnt_u16_be(data, base + 4)?.to_u64()
+    if str_off > tlen || 6 + count * 12 > tlen { return .None }
+
+    let best_rank: i32 = -1
+    let best_platform: u16 = 0
+    let best_start: u64 = 0
+    let best_len: u64 = 0
+    for i in 0..count {
+        let rec = base + 6 + i * 12
+        let plat = sfnt_u16_be(data, rec)?
+        let enc = sfnt_u16_be(data, rec + 2)?
+        let lang = sfnt_u16_be(data, rec + 4)?
+        let nid = sfnt_u16_be(data, rec + 6)?
+        if nid != name_id { continue }
+        let rank = name_record_rank(plat, enc, lang)
+        if rank <= best_rank { continue }
+        let slen = sfnt_u16_be(data, rec + 8)?.to_u64()
+        let soff = sfnt_u16_be(data, rec + 10)?.to_u64()
+        if str_off + soff + slen > tlen { continue }
+        best_rank = rank
+        best_platform = plat
+        best_start = base + str_off + soff
+        best_len = slen
+    }
+    if best_rank < 0 || best_len == 0 { return .None }
+    let raw = data[best_start..best_start + best_len]
+    let decoded = if best_platform == 1 {
+        decode_mac_roman(raw)
+    } else {
+        decode_utf16_be(raw)
+    }
+    if decoded.is_empty() { return .None }
+    .Some(decoded)
+}
+
+/// Parses the required `head` table.
+pub fn parse_head(data: [u8], face_index: u32) -> HeadTable fails { FontError } {
+    let r = require_table_range(data, face_index, TAG_HEAD, "head")?
+    if r.length < 54 {
+        fail FontError.InvalidFormat { msg: "truncated head table" }
+    }
+    let base = r.offset.to_u64()
+    let upem = sfnt_u16_be(data, base + 18)?
+    if upem < 16 || upem > 16384 {
+        fail FontError.InvalidFormat { msg: "head.unitsPerEm out of range" }
+    }
+    HeadTable {
+        units_per_em: upem,
+        x_min: sfnt_i16_be(data, base + 36)?,
+        y_min: sfnt_i16_be(data, base + 38)?,
+        x_max: sfnt_i16_be(data, base + 40)?,
+        y_max: sfnt_i16_be(data, base + 42)?,
+        mac_style: sfnt_u16_be(data, base + 44)?,
+        index_to_loc_format: sfnt_i16_be(data, base + 50)?,
+    }
+}
+
+/// Parses the required `hhea` table.
+pub fn parse_hhea(data: [u8], face_index: u32) -> HheaTable fails { FontError } {
+    let r = require_table_range(data, face_index, TAG_HHEA, "hhea")?
+    if r.length < 36 {
+        fail FontError.InvalidFormat { msg: "truncated hhea table" }
+    }
+    let base = r.offset.to_u64()
+    HheaTable {
+        ascent: sfnt_i16_be(data, base + 4)?,
+        descent: sfnt_i16_be(data, base + 6)?,
+        line_gap: sfnt_i16_be(data, base + 8)?,
+        num_hmetrics: sfnt_u16_be(data, base + 34)?,
+    }
+}
+
+/// Parses `maxp.numGlyphs`.
+pub fn parse_maxp_num_glyphs(data: [u8], face_index: u32) -> u16 fails { FontError } {
+    let r = require_table_range(data, face_index, TAG_MAXP, "maxp")?
+    if r.length < 6 {
+        fail FontError.InvalidFormat { msg: "truncated maxp table" }
+    }
+    let n = sfnt_u16_be(data, r.offset.to_u64() + 4)?
+    if n == 0 {
+        fail FontError.InvalidFormat { msg: "maxp.numGlyphs is zero" }
+    }
+    n
+}
+
+/// Parses the optional `OS/2` table.
+pub fn parse_os2(data: [u8], face_index: u32) -> Option<Os2Table> fails { FontError } {
+    let .Some(r) = find_table_range(data, face_index, TAG_OS2)? else { return .None }
+    if r.length < 64 { return .None }
+    let base = r.offset.to_u64()
+    let version = sfnt_u16_be(data, base)?
+    let weight_class = sfnt_u16_be(data, base + 4)?
+    let fs_selection = sfnt_u16_be(data, base + 62)?
+    let x_height: Option<i16> = if version >= 2 && r.length >= 88 {
+        .Some(sfnt_i16_be(data, base + 86)?)
+    } else {
+        .None
+    }
+    let cap_height: Option<i16> = if version >= 2 && r.length >= 90 {
+        .Some(sfnt_i16_be(data, base + 88)?)
+    } else {
+        .None
+    }
+    .Some(Os2Table { weight_class, fs_selection, x_height, cap_height })
+}
+
+/// Parses the optional `post` table header.
+pub fn parse_post(data: [u8], face_index: u32) -> Option<PostTable> fails { FontError } {
+    let .Some(r) = find_table_range(data, face_index, TAG_POST)? else { return .None }
+    if r.length < 16 { return .None }
+    let base = r.offset.to_u64()
+    let italic_angle_fixed = sfnt_i32_be(data, base + 4)?
+    let underline_position = sfnt_i16_be(data, base + 8)?
+    let underline_thickness = sfnt_i16_be(data, base + 10)?
+    let is_fixed_pitch = sfnt_u32_be(data, base + 12)? != 0
+    .Some(PostTable { italic_angle_fixed, underline_position, underline_thickness, is_fixed_pitch })
+}
+
+priv fn resolve_font_style(head: HeadTable, os2: Option<Os2Table>, post: Option<PostTable>) -> FontStyle {
+    if os2 is .Some(o) {
+        if (o.fs_selection & 0x0200u16) != 0 { return .Oblique }
+        if (o.fs_selection & 0x0001u16) != 0 { return .Italic }
+    }
+    if (head.mac_style & 0x0002u16) != 0 { return .Italic }
+    if post is .Some(p) {
+        if p.italic_angle_fixed != 0 { return .Italic }
+    }
+    .Normal
+}
+
+/// Extracts `FontMetadata` for `face_index` from raw SFNT or `.ttc` bytes.
+pub fn parse_face_metadata(data: [u8], face_index: u32) -> FontMetadata fails { FontError } {
+    let total_faces = face_count(data)?
+    if face_index >= total_faces {
+        fail FontError.InvalidFaceIndex { index: face_index, count: total_faces }
+    }
+    let head = parse_head(data, face_index)?
+    let hhea = parse_hhea(data, face_index)?
+    let num_glyphs = parse_maxp_num_glyphs(data, face_index)?
+    let os2 = parse_os2(data, face_index)?
+    let post = parse_post(data, face_index)?
+
+    let id1 = read_name_id(data, face_index, 1)?
+    let id2 = read_name_id(data, face_index, 2)?
+    let id16 = read_name_id(data, face_index, 16)?
+    let id17 = read_name_id(data, face_index, 17)?
+
+    let family = if id16 is .Some(s) {
+        s.clone()
+    } else if id1 is .Some(s) {
+        s.clone()
+    } else {
+        ""
+    }
+    let subfamily = if id17 is .Some(s) {
+        s.clone()
+    } else if id2 is .Some(s) {
+        s.clone()
+    } else {
+        ""
+    }
+    let weight: u16 = if os2 is .Some(o) {
+        if o.weight_class > 0 { o.weight_class } else { 400 }
+    } else if (head.mac_style & 0x0001u16) != 0 {
+        700
+    } else {
+        400
+    }
+    let style = resolve_font_style(head, os2, post)
+    let x_height: Option<i16> = if os2 is .Some(o) { o.x_height } else { .None }
+    let cap_height: Option<i16> = if os2 is .Some(o) { o.cap_height } else { .None }
+
+    FontMetadata {
+        family,
+        subfamily,
+        typographic_family: id16,
+        typographic_subfamily: id17,
+        weight,
+        style,
+        units_per_em: head.units_per_em,
+        ascent: hhea.ascent,
+        descent: hhea.descent,
+        line_gap: hhea.line_gap,
+        x_height,
+        cap_height,
+        num_glyphs,
+        face_index,
+        face_count: total_faces,
+    }
+}
+
+priv fn cmap4_rank(plat: u16, enc: u16) -> i32 {
+    if plat == 3 && enc == 1 { return 3 }
+    if plat == 0 && enc == 3 { return 2 }
+    if plat == 0 && enc <= 2 { return 1 }
+    -1
+}
+
+priv fn cmap12_rank(plat: u16, enc: u16) -> i32 {
+    if plat == 3 && enc == 10 { return 3 }
+    if plat == 0 && enc == 4 { return 2 }
+    -1
+}
+
+priv fn push_cmap_entry_merged(mut out: Vec<CmapEntry>, cp: u32, gid: u16) {
+    if !out.is_empty() {
+        let last_idx = out.len() - 1
+        let last = out[last_idx]
+        let span = last.end_cp - last.start_cp
+        if last.end_cp + 1 == cp && last.start_gid.to_u32() + span + 1 == gid.to_u32() {
+            out[last_idx] = CmapEntry { start_cp: last.start_cp, end_cp: cp, start_gid: last.start_gid }
+            return
+        }
+    }
+    out.push(CmapEntry { start_cp: cp, end_cp: cp, start_gid: gid })
+}
+
+priv fn parse_cmap_fmt4(data: [u8], sub_off: u64, cmap_end: u64, num_glyphs: u16) -> Vec<CmapEntry> fails { FontError } {
+    if sub_off + 14 > cmap_end { return [] }
+    let length = sfnt_u16_be(data, sub_off + 2)?.to_u64()
+    if length < 14 || sub_off + length > cmap_end { return [] }
+    let sub_end = sub_off + length
+    let seg_count_x2 = sfnt_u16_be(data, sub_off + 6)?.to_u64()
+    if seg_count_x2 < 2 || seg_count_x2 % 2 != 0 || 16 + 4 * seg_count_x2 > length { return [] }
+    let seg_count = seg_count_x2 / 2
+    let end_base = sub_off + 14
+    let start_base = sub_off + 16 + seg_count_x2
+    let delta_base = sub_off + 16 + 2 * seg_count_x2
+    let range_base = sub_off + 16 + 3 * seg_count_x2
+    let out: Vec<CmapEntry> = Vec.with_capacity(seg_count)
+    for i in 0..seg_count {
+        let end_code = sfnt_u16_be(data, end_base + i * 2)?.to_u32()
+        let start_code = sfnt_u16_be(data, start_base + i * 2)?.to_u32()
+        let id_delta = sfnt_i16_be(data, delta_base + i * 2)?
+        let range_at = range_base + i * 2
+        let id_range_off = sfnt_u16_be(data, range_at)?.to_u64()
+        if start_code == 0xFFFF && end_code == 0xFFFF { break }
+        if start_code > end_code { continue }
+        if id_range_off == 0 {
+            let first = (start_code.to_i32() + id_delta.to_i32()) & 0xFFFF
+            let span = end_code - start_code
+            if first.to_u64() + span.to_u64() < num_glyphs.to_u64() {
+                if first == 0 {
+                    if start_code < end_code {
+                        out.push(CmapEntry { start_cp: start_code + 1, end_cp: end_code, start_gid: 1 })
+                    }
+                } else {
+                    out.push(CmapEntry { start_cp: start_code, end_cp: end_code, start_gid: first.to_u16() })
+                }
+            }
+        } else {
+            let arr_base = range_at + id_range_off
+            let cp = start_code
+            while cp <= end_code {
+                let g_at = arr_base + (cp - start_code).to_u64() * 2
+                if g_at + 2 > sub_end { break }
+                let raw_gid = sfnt_u16_be(data, g_at)?
+                if raw_gid != 0 {
+                    let gid = ((raw_gid.to_i32() + id_delta.to_i32()) & 0xFFFF).to_u16()
+                    if gid != 0 && gid < num_glyphs {
+                        push_cmap_entry_merged(mut out, cp, gid)
+                    }
+                }
+                cp += 1
+            }
+        }
+    }
+    out
+}
+
+priv fn parse_cmap_fmt12(data: [u8], sub_off: u64, cmap_end: u64, num_glyphs: u16) -> Vec<CmapEntry> fails { FontError } {
+    if sub_off + 16 > cmap_end { return [] }
+    let length = sfnt_u32_be(data, sub_off + 4)?.to_u64()
+    if length < 16 || sub_off + length > cmap_end { return [] }
+    let num_groups = sfnt_u32_be(data, sub_off + 12)?.to_u64()
+    if num_groups > 65_536 || 16 + num_groups * 12 > length { return [] }
+    let out: Vec<CmapEntry> = Vec.with_capacity(num_groups)
+    for i in 0..num_groups {
+        let g = sub_off + 16 + i * 12
+        let start_cp = sfnt_u32_be(data, g)?
+        let end_cp = sfnt_u32_be(data, g + 4)?
+        let start_gid = sfnt_u32_be(data, g + 8)?
+        if start_cp > end_cp || end_cp > 0x10FFFF || start_gid > 65535 { continue }
+        let span = (end_cp - start_cp).to_u64()
+        if start_gid.to_u64() + span >= num_glyphs.to_u64() { continue }
+        if start_gid == 0 {
+            if start_cp < end_cp {
+                out.push(CmapEntry { start_cp: start_cp + 1, end_cp: end_cp, start_gid: 1 })
+            }
+        } else {
+            out.push(CmapEntry { start_cp: start_cp, end_cp: end_cp, start_gid: start_gid.to_u16() })
+        }
+    }
+    out
+}
+
+priv fn bsearch_cmap_entries(entries: [CmapEntry], cp: u32) -> Option<GlyphId> {
+    let lo: u64 = 0
+    let hi = entries.len()
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2
+        let e = entries[mid]
+        if cp < e.start_cp {
+            hi = mid
+        } else if cp > e.end_cp {
+            lo = mid + 1
+        } else {
+            let gid = e.start_gid.to_u32() + (cp - e.start_cp)
+            if gid <= 65535 { return .Some(GlyphId { id: gid.to_u16() }) }
+            return .None
+        }
+    }
+    .None
+}
+
+/// Decodes `data` (WOFF/WOFF2/SFNT/TTC) and parses `face_index` into an owned `FontFace`.
+pub fn face_at(data: [u8], face_index: u32) -> FontFace fails { FontError } {
+    let decoded = decode_font_bytes(data)?
+    face_from_decoded(move decoded, face_index)?
+}
+
+/// Parses `face_index` from already-decoded SFNT or `.ttc` bytes without copying again.
+pub fn face_from_decoded(move decoded: Vec<u8>, face_index: u32) -> FontFace fails { FontError } {
+    let view = decoded.view_of()
+    let metadata = parse_face_metadata(view, face_index)?
+    let head = parse_head(view, face_index)?
+    let hhea = parse_hhea(view, face_index)?
+    let post = parse_post(view, face_index)?
+    let hmtx_range = find_table_range(view, face_index, TAG_HMTX)?
+    let loca_range = find_table_range(view, face_index, TAG_LOCA)?
+    let glyf_range = find_table_range(view, face_index, TAG_GLYF)?
+    let cff_range = find_table_range(view, face_index, TAG_CFF)?
+    let cff2_range = find_table_range(view, face_index, TAG_CFF2)?
+    let math_range = find_table_range(view, face_index, TAG_MATH)?
+
+    let cmap12: Vec<CmapEntry> = []
+    let cmap4: Vec<CmapEntry> = []
+    if find_table_range(view, face_index, TAG_CMAP)? is .Some(cr) {
+        let cmap_off = cr.offset.to_u64()
+        let cmap_end = cmap_off + cr.length.to_u64()
+        if cr.length >= 4 {
+            let num_sub = sfnt_u16_be(view, cmap_off + 2)?.to_u64()
+            if 4 + num_sub * 8 <= cr.length.to_u64() {
+                let best12_rank: i32 = -1
+                let best12_off: u64 = 0
+                let best4_rank: i32 = -1
+                let best4_off: u64 = 0
+                for i in 0..num_sub {
+                    let rec = cmap_off + 4 + i * 8
+                    let plat = sfnt_u16_be(view, rec)?
+                    let enc = sfnt_u16_be(view, rec + 2)?
+                    let rel = sfnt_u32_be(view, rec + 4)?.to_u64()
+                    let sub_off = cmap_off + rel
+                    if sub_off + 2 > cmap_end { continue }
+                    let fmt = sfnt_u16_be(view, sub_off)?
+                    if fmt == 12 {
+                        let rk = cmap12_rank(plat, enc)
+                        if rk > best12_rank {
+                            best12_rank = rk
+                            best12_off = sub_off
+                        }
+                    } else if fmt == 4 {
+                        let rk = cmap4_rank(plat, enc)
+                        if rk > best4_rank {
+                            best4_rank = rk
+                            best4_off = sub_off
+                        }
+                    }
+                }
+                if best12_rank >= 0 {
+                    cmap12 = parse_cmap_fmt12(view, best12_off, cmap_end, metadata.num_glyphs)?
+                }
+                if best4_rank >= 0 {
+                    cmap4 = parse_cmap_fmt4(view, best4_off, cmap_end, metadata.num_glyphs)?
+                }
+            }
+        }
+    }
+
+    FontFace {
+        data: move decoded,
+        face_index,
+        metadata,
+        head,
+        hhea,
+        post,
+        hmtx_range,
+        loca_range,
+        glyf_range,
+        cff_range,
+        cff2_range,
+        math_range,
+        cmap12,
+        cmap4,
+    }
+}
+
+/// Decodes `data` (WOFF/WOFF2/SFNT/TTC) and returns metadata for EVERY face in the file/collection.
+pub fn all_face_metadata(data: [u8]) -> Vec<FontMetadata> fails { FontError } {
+    let decoded = decode_font_bytes(data)?
+    let count = face_count(decoded.view_of())?
+    let out: Vec<FontMetadata> = Vec.with_capacity(count.to_u64())
+    for i in 0..count {
+        out.push(parse_face_metadata(decoded.view_of(), i)?)
+    }
+    out
+}
+
+/// Decodes `data` (WOFF/WOFF2/SFNT/TTC) and returns all distinct non-empty family names
+/// (preferring `name` ID 16 -> ID 1) across every face in the font or `.ttc` collection.
+pub fn all_family_names(data: [u8]) -> Vec<str> fails { FontError } {
+    let metas = all_face_metadata(data)?
+    let names: Vec<str> = Vec.with_capacity(metas.len())
+    for m in metas {
+        if m.family.is_empty() { continue }
+        let seen = for existing in names {
+            if existing == m.family { break true }
+        } else { false }
+        if !seen {
+            names.push(m.family.clone())
+        }
+    }
+    names
+}
+
+/// Maps a Unicode scalar value to a `GlyphId` using `cmap` format 12 (preferred) or format 4.
+pub fn FontFace.glyph_id(face: FontFace, codepoint: u32) -> Option<GlyphId> {
+    if bsearch_cmap_entries(face.cmap12.view_of(), codepoint) is .Some(g) {
+        return .Some(g)
+    }
+    bsearch_cmap_entries(face.cmap4.view_of(), codepoint)
+}
+
+/// Reads horizontal advance width and left side bearing for `glyph_id` from `hmtx`.
+pub fn FontFace.hmetrics(face: FontFace, glyph_id: GlyphId) -> HorizontalMetrics {
+    let .Some(r) = face.hmtx_range else {
+        return HorizontalMetrics { advance_width: 0, lsb: 0 }
+    }
+    let nh = face.hhea.num_hmetrics.to_u64()
+    if nh == 0 {
+        return HorizontalMetrics { advance_width: 0, lsb: 0 }
+    }
+    let base = r.offset.to_u64()
+    let tlen = r.length.to_u64()
+    let gid = glyph_id.id.to_u64()
+    let data = face.data.view_of()
+    if gid < nh {
+        let at = gid * 4
+        if at + 4 > tlen { return HorizontalMetrics { advance_width: 0, lsb: 0 } }
+        let adv = std.bytes.load_u16_be(data, base + at)
+        let raw_lsb = std.bytes.load_u16_be(data, base + at + 2)
+        let lsb = if raw_lsb >= 32768 { (raw_lsb.to_i32() - 65536).to_i16() } else { raw_lsb.to_i16() }
+        return HorizontalMetrics { advance_width: adv, lsb }
+    }
+    let last_at = (nh - 1) * 4
+    let adv = if last_at + 2 <= tlen { std.bytes.load_u16_be(data, base + last_at) } else { 0u16 }
+    let lsb_at = nh * 4 + (gid - nh) * 2
+    let lsb = if lsb_at + 2 <= tlen {
+        let raw_lsb = std.bytes.load_u16_be(data, base + lsb_at)
+        if raw_lsb >= 32768 { (raw_lsb.to_i32() - 65536).to_i16() } else { raw_lsb.to_i16() }
+    } else {
+        0i16
+    }
+    HorizontalMetrics { advance_width: adv, lsb }
+}
+
+/// Returns `true` if `face` has TrueType `glyf`+`loca` outlines.
+pub fn FontFace.has_glyf(face: FontFace) -> bool {
+    face.glyf_range.is_some() && face.loca_range.is_some()
+}
+
+/// Returns `true` if `face` has OpenType `CFF ` or `CFF2` outlines.
+pub fn FontFace.has_cff(face: FontFace) -> bool {
+    face.cff_range.is_some() || face.cff2_range.is_some()
+}
+
+/// Computes the exact tight axis-aligned bounding box of a sequence of `PathOp`s,
+/// solving analytic quadratic and cubic Bézier extrema (`B'(t) = 0`) for `t in (0, 1)`.
+pub fn tight_bbox_of_ops(ops: [PathOp]) -> Option<BBox> {
+    let has_pt = false
+    let min_x: f32 = 0.0
+    let min_y: f32 = 0.0
+    let max_x: f32 = 0.0
+    let max_y: f32 = 0.0
+    let cur_x: f32 = 0.0
+    let cur_y: f32 = 0.0
+    let start_x: f32 = 0.0
+    let start_y: f32 = 0.0
+
+    for op in ops {
+        match op {
+            .MoveTo { x, y } => {
+                cur_x = x
+                cur_y = y
+                start_x = x
+                start_y = y
+                if !has_pt {
+                    min_x = x; max_x = x; min_y = y; max_y = y; has_pt = true
+                } else {
+                    if x < min_x { min_x = x }
+                    if x > max_x { max_x = x }
+                    if y < min_y { min_y = y }
+                    if y > max_y { max_y = y }
+                }
+            }
+            .LineTo { x, y } => {
+                cur_x = x
+                cur_y = y
+                if !has_pt {
+                    min_x = x; max_x = x; min_y = y; max_y = y; has_pt = true
+                } else {
+                    if x < min_x { min_x = x }
+                    if x > max_x { max_x = x }
+                    if y < min_y { min_y = y }
+                    if y > max_y { max_y = y }
+                }
+            }
+            .QuadTo { cx, cy, x, y } => {
+                // Include endpoint and analytic quadratic extremum if t in (0, 1)
+                let (qx_min, qx_max) = quad_axis_bounds(cur_x, cx, x)
+                let (qy_min, qy_max) = quad_axis_bounds(cur_y, cy, y)
+                if !has_pt {
+                    min_x = qx_min; max_x = qx_max; min_y = qy_min; max_y = qy_max; has_pt = true
+                } else {
+                    if qx_min < min_x { min_x = qx_min }
+                    if qx_max > max_x { max_x = qx_max }
+                    if qy_min < min_y { min_y = qy_min }
+                    if qy_max > max_y { max_y = qy_max }
+                }
+                cur_x = x
+                cur_y = y
+            }
+            .CubicTo { c1x, c1y, c2x, c2y, x, y } => {
+                let (cx_min, cx_max) = cubic_axis_bounds(cur_x, c1x, c2x, x)
+                let (cy_min, cy_max) = cubic_axis_bounds(cur_y, c1y, c2y, y)
+                if !has_pt {
+                    min_x = cx_min; max_x = cx_max; min_y = cy_min; max_y = cy_max; has_pt = true
+                } else {
+                    if cx_min < min_x { min_x = cx_min }
+                    if cx_max > max_x { max_x = cx_max }
+                    if cy_min < min_y { min_y = cy_min }
+                    if cy_max > max_y { max_y = cy_max }
+                }
+                cur_x = x
+                cur_y = y
+            }
+            .Close => {
+                cur_x = start_x
+                cur_y = start_y
+            }
+        }
+    }
+    if !has_pt { return .None }
+    .Some(BBox { min_x, min_y, max_x, max_y })
+}
+
+priv fn quad_axis_bounds(p0: f32, p1: f32, p2: f32) -> (f32, f32) {
+    let lo = if p0 < p2 { p0 } else { p2 }
+    let hi = if p0 > p2 { p0 } else { p2 }
+    let denom = p0 - 2.0 * p1 + p2
+    if denom != 0.0 {
+        let t = (p0 - p1) / denom
+        if t > 0.0 && t < 1.0 {
+            let mt = 1.0 - t
+            let v = mt * mt * p0 + 2.0 * mt * t * p1 + t * t * p2
+            if v < lo { lo = v }
+            if v > hi { hi = v }
+        }
+    }
+    (lo, hi)
+}
+
+priv fn eval_cubic(p0: f32, p1: f32, p2: f32, p3: f32, t: f32) -> f32 {
+    let mt = 1.0 - t
+    let mt2 = mt * mt
+    let t2 = t * t
+    mt2 * mt * p0 + 3.0 * mt2 * t * p1 + 3.0 * mt * t2 * p2 + t2 * t * p3
+}
+
+priv fn cubic_axis_bounds(p0: f32, p1: f32, p2: f32, p3: f32) -> (f32, f32) {
+    let lo = if p0 < p3 { p0 } else { p3 }
+    let hi = if p0 > p3 { p0 } else { p3 }
+    // B'(t) = 3 * (a*t^2 + 2*b*t + c) = 0
+    let a = -p0 + 3.0 * p1 - 3.0 * p2 + p3
+    let b = 2.0 * (p0 - 2.0 * p1 + p2)
+    let c = p1 - p0
+    let eps: f32 = 1e-7
+    let abs_a = if a < 0.0 { -a } else { a }
+    if abs_a < eps {
+        let abs_b = if b < 0.0 { -b } else { b }
+        if abs_b >= eps {
+            let t = -c / b
+            if t > 0.0 && t < 1.0 {
+                let v = eval_cubic(p0, p1, p2, p3, t)
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    } else {
+        let disc = b * b - 4.0 * a * c
+        if disc >= 0.0 {
+            let sq = std.f32.sqrt(disc)
+            let t1 = (-b - sq) / (2.0 * a)
+            if t1 > 0.0 && t1 < 1.0 {
+                let v = eval_cubic(p0, p1, p2, p3, t1)
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+            let t2 = (-b + sq) / (2.0 * a)
+            if t2 > 0.0 && t2 < 1.0 {
+                let v = eval_cubic(p0, p1, p2, p3, t2)
+                if v < lo { lo = v }
+                if v > hi { hi = v }
+            }
+        }
+    }
+    (lo, hi)
+}

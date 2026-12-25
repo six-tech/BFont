@@ -1,0 +1,285 @@
+/// Tests for TrueType `glyf` (simple + composite) and OpenType `CFF`/`CFF2` vector outlines
+/// and mathematically exact tight curve bounding boxes.
+namespace bfont.tests
+
+priv fn outline_read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "pkg/bfont/tests/fixtures/$name"
+    if std.sys.Fs.exists(p1)? {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = "tests/fixtures/$name"
+    std.sys.Fs.read(p2)?
+}
+
+priv fn outline_count_closes(ops: [bfont.PathOp]) -> u64 {
+    let n: u64 = 0
+    for op in ops {
+        if op is .Close { n += 1 }
+    }
+    n
+}
+
+priv fn outline_build_synthetic_cff2_font() -> Vec<u8> {
+    // Minimal SFNT ("OTTO") containing head, hhea, maxp, CFF2 (with vstore + blend + rmoveto/rlineto/rrcurveto)
+    let cff2 = std.bytes.Bytes.with_capacity(128)
+    // Header (5 bytes): major=2, minor=0, hdrSize=5, topDictLength
+    // Top DICT will be: <cs_off> 17 <vstore_off> 24 <fdarr_off> 12 36
+    // Let's build body pieces after header (offset 5) + Top DICT (14 bytes -> global subrs at 19)
+    // Global Subrs INDEX (4 bytes: count=0) at 19..23
+    // CharStrings INDEX at 23: 1 glyph (gid 0):
+    //   100 0 (blend? wait: test blend with 2 base args + 2*1 delta args + k=2 -> 16)
+    //   Let's encode: 100 0 10 -5 2 16 21 (rmoveto(100, 0)), 200 0 5 (rlineto(200, 0)), 0 300 5 (rlineto(0, 300))
+    //   Bytes: (100+139=239), (0+139=139), (10+139=149), (-5+139=134), (2+139=141), 16, 21,
+    //          (28 0 200), 139, 5, 139, (28 1 44), 5
+    let cs_bytes: [u8; 17] = [
+        239u8, 139u8, 149u8, 134u8, 141u8, 16u8, 21u8,
+        28u8, 0u8, 200u8, 139u8, 5u8,
+        139u8, 28u8, 1u8, 44u8, 5u8,
+    ]
+    // CharStrings INDEX (v2): count=1 (4B) + offSize=1 (1B) + offs [1, 18] (2B) + 17B data = 24 bytes (at 23..47)
+    // vstore at 47: 2B length (22) + IVS header: fmt=1(2B), regionListOff=12(4B), dataCount=1(2B), dataOff[0]=12(4B)
+    //   Wait: at ivs+12 -> IVD: itemCount=0(2B), shortDeltaCount=0(2B), regionIndexCount=1(2B), regionIdx[0]=0(2B)
+    //   Total vstore = 2 + 12 + 8 = 22 bytes (at 47..69)
+    let td_len: u16 = 4
+    let cs_off_actual: u8 = 13 + 139
+    let vs_off_actual: u8 = 37 + 139
+
+    cff2.push_byte(2u8) // major
+    cff2.push_byte(0u8) // minor
+    cff2.push_byte(5u8) // hdrSize
+    cff2.push_u16_be(td_len)
+    // Top DICT (4 bytes at 5..9)
+    cff2.push_byte(cs_off_actual)
+    cff2.push_byte(17u8) // CharStrings
+    cff2.push_byte(vs_off_actual)
+    cff2.push_byte(24u8) // vstore
+    // Global Subr INDEX (4 bytes at 9..13): count=0
+    cff2.push_u32_be(0u32)
+    // CharStrings INDEX (24 bytes at 13..37)
+    cff2.push_u32_be(1u32) // count
+    cff2.push_byte(1u8) // offSize
+    cff2.push_byte(1u8) // off[0]
+    cff2.push_byte(18u8) // off[1] = 1 + 17
+    cff2.push_bytes(cs_bytes)
+    // vstore (22 bytes at 37..59)
+    cff2.push_u16_be(20u16) // length
+    cff2.push_u16_be(1u16) // IVS format
+    cff2.push_u32_be(12u32) // regionListOffset
+    cff2.push_u16_be(1u16) // itemVariationDataCount
+    cff2.push_u32_be(12u32) // itemVariationDataOffsets[0]
+    // IVD at ivs+12
+    cff2.push_u16_be(0u16) // itemCount
+    cff2.push_u16_be(0u16) // wordDeltaCount
+    cff2.push_u16_be(1u16) // regionIndexCount = 1
+    cff2.push_u16_be(0u16) // regionIndexes[0]
+
+    let cff2_vec = std.bytes.Bytes.into_vec(move cff2)
+    let cff2_len = cff2_vec.len().to_u32()
+
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("OTTO")
+    b.push_u16_be(4u16)
+    b.push_u16_be(64u16)
+    b.push_u16_be(2u16)
+    b.push_u16_be(0u16)
+    // Directory: CFF2, head, hhea, maxp (76 bytes header+dir)
+    let head_off: u32 = 76
+    let hhea_off: u32 = 132
+    let maxp_off: u32 = 168
+    let cff2_off: u32 = 176
+    b.push_str("CFF2"); b.push_u32_be(0u32); b.push_u32_be(cff2_off); b.push_u32_be(cff2_len)
+    b.push_str("head"); b.push_u32_be(0u32); b.push_u32_be(head_off); b.push_u32_be(54u32)
+    b.push_str("hhea"); b.push_u32_be(0u32); b.push_u32_be(hhea_off); b.push_u32_be(36u32)
+    b.push_str("maxp"); b.push_u32_be(0u32); b.push_u32_be(maxp_off); b.push_u32_be(6u32)
+
+    for _ in 0..18u64 { b.push_byte(0u8) }
+    b.push_u16_be(1000u16)
+    for _ in 0..36u64 { b.push_byte(0u8) } // 54 + 2 pad
+    b.push_u32_be(0x0001_0000u32); b.push_u16_be(800u16); b.push_u16_be(65336u16)
+    for _ in 0..26u64 { b.push_byte(0u8) }
+    b.push_u16_be(1u16)
+    b.push_u32_be(0x0000_5000u32); b.push_u16_be(1u16); b.push_u16_be(0u16)
+    b.push_bytes(cff2_vec.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "TrueType glyf extracts simple and composite outlines with tight bboxes on Inter and JetBrainsMono" {
+    provide { std.sys.Host } {
+        let inter_bytes = outline_read_fixture("Inter-Regular.ttf")?
+        let inter = bfont.face_at(inter_bytes.view_of(), 0)?
+        assert inter.has_glyf()
+
+        // Simple glyphs: 'A', 'O', 'g', '8'
+        let cps: [u32; 4] = [0x41u32, 0x4Fu32, 0x67u32, 0x38u32]
+        for cp in cps {
+            let .Some(gid) = inter.glyph_id(cp) else { assert false; return }
+            let ol = inter.glyph_outline(gid)?
+            assert !ol.ops.is_empty()
+            assert outline_count_closes(ol.ops.view_of()) >= 1
+            assert ol.advance_width > 0
+            if ol.bbox is .Some(bb) {
+                assert bb.min_x < bb.max_x
+                assert bb.min_y < bb.max_y
+                assert bb.min_x >= inter.head.x_min.to_f32() - 1.0
+                assert bb.max_x <= inter.head.x_max.to_f32() + 1.0
+                assert bb.min_y >= inter.head.y_min.to_f32() - 1.0
+                assert bb.max_y <= inter.head.y_max.to_f32() + 1.0
+            } else {
+                assert false
+            }
+        }
+
+        // Composite accented glyph 'É' (U+00C9) must be taller than base 'E' (U+0045) and have >= 2 contours
+        let .Some(g_e) = inter.glyph_id(0x0045) else { assert false; return }
+        let .Some(g_e_acute) = inter.glyph_id(0x00C9) else { assert false; return }
+        let ol_e = inter.glyph_outline(g_e)?
+        let ol_ea = inter.glyph_outline(g_e_acute)?
+        assert outline_count_closes(ol_ea.ops.view_of()) >= 2
+        if ol_e.bbox is .Some(be) {
+            if ol_ea.bbox is .Some(bea) {
+                assert bea.max_y > be.max_y + 100.0
+            } else {
+                assert false
+            }
+        } else {
+            assert false
+        }
+
+        // Space glyph has empty outline, None bbox, positive advance
+        let .Some(g_sp) = inter.glyph_id(0x0020) else { assert false; return }
+        let ol_sp = inter.glyph_outline(g_sp)?
+        assert ol_sp.ops.is_empty()
+        assert ol_sp.bbox.is_none()
+        assert ol_sp.advance_width > 0
+
+        // JetBrainsMono outline extraction
+        let jb_bytes = outline_read_fixture("JetBrainsMono-Regular.ttf")?
+        let jb = bfont.face_at(jb_bytes.view_of(), 0)?
+        let .Some(g_jb_m) = jb.glyph_id(0x004D) else { assert false; return }
+        let ol_jb = jb.glyph_outline(g_jb_m)?
+        assert !ol_jb.ops.is_empty()
+        assert ol_jb.bbox.is_some()
+    }
+}
+
+test "OpenType CFF outlines extract cubic contours and tight bboxes on STIXTwoMath" {
+    provide { std.sys.Host } {
+        let stix_bytes = outline_read_fixture("STIXTwoMath-Regular.otf")?
+        let stix = bfont.face_at(stix_bytes.view_of(), 0)?
+        assert stix.has_cff()
+
+        // Test Latin, summation (U+2211), integral (U+222B), mathematical italic x (U+1D465)
+        let cps: [u32; 5] = [0x41u32, 0x4Fu32, 0x2211u32, 0x222Bu32, 0x1D465u32]
+        let saw_cubic = false
+        for cp in cps {
+            let .Some(gid) = stix.glyph_id(cp) else { assert false; return }
+            let ol = stix.glyph_outline(gid)?
+            assert !ol.ops.is_empty()
+            assert outline_count_closes(ol.ops.view_of()) >= 1
+            for op in ol.ops {
+                if op is .CubicTo { .. } { saw_cubic = true }
+            }
+            if ol.bbox is .Some(bb) {
+                assert bb.min_x < bb.max_x
+                assert bb.min_y < bb.max_y
+                assert bb.min_x >= stix.head.x_min.to_f32() - 2.0
+                assert bb.max_x <= stix.head.x_max.to_f32() + 2.0
+            } else {
+                assert false
+            }
+        }
+        assert saw_cubic
+    }
+}
+
+test "CFF2 charstring with ItemVariationStore blend extracts exact outline and bbox" {
+    let raw = outline_build_synthetic_cff2_font()
+    let face = bfont.face_at(raw.view_of(), 0)?
+    assert face.has_cff()
+    let ol = face.glyph_outline(bfont.GlyphId { id: 0 })?
+    // MoveTo(100, 0), LineTo(300, 0), LineTo(300, 300), Close
+    assert ol.ops.len() == 4
+    if ol.bbox is .Some(bb) {
+        assert bb.min_x == 100.0
+        assert bb.max_x == 300.0
+        assert bb.min_y == 0.0
+        assert bb.max_y == 300.0
+    } else {
+        assert false
+    }
+}
+
+test "tight_bbox_of_ops solves analytic quadratic and cubic Bezier extrema" {
+    // Quadratic from (0,0) through control (50, 100) to (100, 0): true apex is y = 50 (not 100!)
+    let q_ops: Vec<bfont.PathOp> = [
+        bfont.PathOp.MoveTo { x: 0.0, y: 0.0 },
+        bfont.PathOp.QuadTo { cx: 50.0, cy: 100.0, x: 100.0, y: 0.0 },
+        bfont.PathOp.Close,
+    ]
+    if bfont.tight_bbox_of_ops(q_ops.view_of()) is .Some(qbb) {
+        assert qbb.min_x == 0.0 && qbb.max_x == 100.0
+        assert qbb.min_y == 0.0
+        assert qbb.max_y > 49.99 && qbb.max_y < 50.01
+    } else {
+        assert false
+    }
+
+    // Symmetric cubic from (0,0) with controls (0, 100) and (100, 100) to (100, 0): true apex at t=0.5 is y = 75!
+    let c_ops: Vec<bfont.PathOp> = [
+        bfont.PathOp.MoveTo { x: 0.0, y: 0.0 },
+        bfont.PathOp.CubicTo { c1x: 0.0, c1y: 100.0, c2x: 100.0, c2y: 100.0, x: 100.0, y: 0.0 },
+        bfont.PathOp.Close,
+    ]
+    if bfont.tight_bbox_of_ops(c_ops.view_of()) is .Some(cbb) {
+        assert cbb.min_x == 0.0 && cbb.max_x == 100.0
+        assert cbb.min_y == 0.0
+        assert cbb.max_y > 74.99 && cbb.max_y < 75.01
+    } else {
+        assert false
+    }
+}
+
+priv fn outline_build_recursive_cff1_subr_font() -> Vec<u8> {
+    // Minimal CFF1 font where gsubr 0 calls itself infinitely (`-107 callgsubr` = `[32, 29]`)
+    let cff = std.bytes.Bytes.with_capacity(96)
+    // Header (4 bytes): major=1, minor=0, hdrSize=4, offSize=1
+    cff.push_bytes([1u8, 0u8, 4u8, 1u8])
+    // Name INDEX at 4: count=1, offSize=1, offs=[1, 2], data="A" (6 bytes -> ends at 10)
+    cff.push_u16_be(1u16); cff.push_bytes([1u8, 1u8, 2u8, 0x41u8])
+    // Top DICT INDEX at 10: count=1, offSize=1, offs=[1, 3], data=[cs_off+139, 17] (7 bytes -> ends at 17)
+    // String INDEX at 17: count=0 (2 bytes -> ends at 19)
+    // Global Subr INDEX at 19: count=1, offSize=1, offs=[1, 3], data=[32, 29] (7 bytes -> ends at 26)
+    // CharStrings INDEX at 26: count=1, offSize=1, offs=[1, 4], data=[32, 29, 14] (8 bytes -> ends at 34)
+    let cs_off_enc: u8 = 26 + 139 // 165
+    cff.push_u16_be(1u16); cff.push_bytes([1u8, 1u8, 3u8, cs_off_enc, 17u8])
+    cff.push_u16_be(0u16) // String INDEX empty
+    cff.push_u16_be(1u16); cff.push_bytes([1u8, 1u8, 3u8, 32u8, 29u8]) // Global subr 0 calls itself
+    cff.push_u16_be(1u16); cff.push_bytes([1u8, 1u8, 4u8, 32u8, 29u8, 14u8]) // gid 0 calls gsubr 0
+
+    let cff_vec = std.bytes.Bytes.into_vec(move cff)
+    let cff_len = cff_vec.len().to_u32()
+
+    let b = std.bytes.Bytes.with_capacity(256)
+    b.push_str("OTTO")
+    b.push_u16_be(4u16); b.push_u16_be(64u16); b.push_u16_be(2u16); b.push_u16_be(0u16)
+    b.push_str("CFF "); b.push_u32_be(0u32); b.push_u32_be(176u32); b.push_u32_be(cff_len)
+    b.push_str("head"); b.push_u32_be(0u32); b.push_u32_be(76u32); b.push_u32_be(54u32)
+    b.push_str("hhea"); b.push_u32_be(0u32); b.push_u32_be(132u32); b.push_u32_be(36u32)
+    b.push_str("maxp"); b.push_u32_be(0u32); b.push_u32_be(168u32); b.push_u32_be(6u32)
+    for _ in 0..18u64 { b.push_byte(0u8) }
+    b.push_u16_be(1000u16)
+    for _ in 0..36u64 { b.push_byte(0u8) }
+    b.push_u32_be(0x0001_0000u32); b.push_u16_be(800u16); b.push_u16_be(65336u16)
+    for _ in 0..26u64 { b.push_byte(0u8) }
+    b.push_u16_be(1u16)
+    b.push_u32_be(0x0000_5000u32); b.push_u16_be(1u16); b.push_u16_be(0u16)
+    b.push_bytes(cff_vec.view_of())
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "CFF subroutine nesting deeper than 10 fails cleanly with InvalidGlyph" {
+    let raw = outline_build_recursive_cff1_subr_font()
+    let face = bfont.face_at(raw.view_of(), 0)?
+    let res: Result<bfont.GlyphOutline, bfont.FontError> = try { face.glyph_outline(bfont.GlyphId { id: 0 })? }
+    assert res is .Err(bfont.FontError.InvalidGlyph { .. })
+}

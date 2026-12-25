@@ -32,8 +32,8 @@ Pure-Blood (`caps: []`, zero `unsafe`, zero FFI) replacement for legacy `skrifa`
 ## Wave Parity Checklist
 
 - [x] **Wave 0 (`REQ-01`, `REQ-02`, `REQ-04`):** Repo scaffold, frozen `types.blood`, pinned `adonm/blood-woff`, curated fixtures, CI/hygiene scripts.
-- [ ] **Wave 1A (`REQ-05`):** `pkg/bfont_shape` pure `caps: []` `bloodbuzz` adaptation + structured `shape_into_buffer` + OpenType/AAT parity suite.
-- [ ] **Wave 1A (`REQ-06`):** `src/woff.blood` DoS ceilings + `src/sfnt.blood` SFNT & multi-face `.ttc` metadata reader.
-- [ ] **Wave 1A (`REQ-07`):** `src/outline_glyf.blood` + `src/outline_cff.blood` vector `PathOp` outlines & exact tight bboxes.
-- [ ] **Wave 1A (`REQ-08`):** `src/font_db.blood` (`FontDatabase`) + `src/math.blood` (`BMathFont` implementing `math.tex.MathMetrics`, `has_exact_extents: true`, `typeset_to_scene`).
-- [ ] **Wave 1A (`REQ-09`):** `benches/bfont_benches_tests.blood`, `wasm32` cdylib build, full Blood `0.0.22` finish gate (`0` lint findings).
+- [x] **Wave 1A (`REQ-05`):** `pkg/bfont_shape` pure `caps: []` `bloodbuzz` adaptation (38 shaping modules, MIT `LICENSE`/`NOTICE`) + direct structured `shape_into_buffer` + OpenType/AAT parity suite (`pkg/bfont_shape/tests/shape_parity_tests.blood`).
+- [x] **Wave 1A (`REQ-06`):** `src/woff.blood` WOFF1/WOFF2 pre-decode DoS ceilings + `src/sfnt.blood` SFNT & multi-face `.ttc` metadata reader (`name` UTF-16BE/MacRoman IDs 1/2/16/17, `head`, `hhea`, `OS/2`, `maxp`, `hmtx`, `cmap` 4/12, `loca`, `post`).
+- [x] **Wave 1A (`REQ-07`):** `src/outline_glyf.blood` (simple + composite 2×2/anchor, bounded recursion) + `src/outline_cff.blood` (`CFF` v1 + `CFF2` blend/vstore, bounded `<= 10` subrs) emitting `PathOp` + analytic exact tight `BBox`.
+- [x] **Wave 1A (`REQ-08`):** `src/font_db.blood` (`FontDatabase` w/ `std.SecureMap.with_key`, 10-family CSS generic fallbacks, `shape_text` facade) + `src/math.blood` (`BMathFont` implementing `math.tex.MathMetrics` w/ `has_exact_extents: true`, `typeset_to_scene` keyed strictly by `glyph_id`, `CurrentColor`, `AXIS = 0.25 em` / `OVERSHOOT = 0.05 em`, `\color`/`\cancel`/`\text`).
+- [x] **Wave 1A (`REQ-09`):** `benches/bfont_benches_tests.blood` (`@budget(max_heap_allocs: 0)` proofs + `-O3` bench), `wasm32-unknown-unknown` `cdylib` linkage verified (both minimal 2.8 KB and full-stack 1.37 MB), full Blood `0.0.22` finish gate (`0` lint findings, 28/28 dev + release tests passed).

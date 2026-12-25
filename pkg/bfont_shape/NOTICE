@@ -1,0 +1,5 @@
+bfont_shape — Pure-Blood OpenType and AAT text shaping engine.
+Adapted from jpowersdev/bloodbuzz (commit bf2143180f71536411a51d145e4830d004233c14)
+Copyright (c) 2026 Jonathan Powers, licensed under the MIT License (see LICENSE).
+Modifications: removed CLI, Wasm FFI entrypoints, and host capabilities; renamed namespace
+to bfont_shape; added direct structured shape_into_buffer API and Blood 0.0.22 lint fixes.

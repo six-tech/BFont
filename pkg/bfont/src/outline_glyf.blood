@@ -1,0 +1,442 @@
+/// Clean-room TrueType `glyf` + `loca` vector outline extractor (simple + composite glyphs).
+namespace bfont
+
+/// Maximum composite glyph nesting depth before rejecting cyclic/malformed glyphs.
+pub const MAX_GLYF_COMPOSITE_DEPTH: u32 = 32
+
+/// Maximum points accepted for a single glyph outline.
+pub const MAX_GLYF_POINTS: u64 = 65_536
+
+@derive(Copy, std.Eq)
+priv struct GlyfPoint {
+    priv x: f32
+    priv y: f32
+    priv on_curve: bool
+}
+
+@derive(Copy, std.Eq)
+priv struct GlyfAffine {
+    priv xx: f32
+    priv yx: f32
+    priv xy: f32
+    priv yy: f32
+    priv dx: f32
+    priv dy: f32
+}
+
+priv fn glyf_affine_identity() -> GlyfAffine {
+    GlyfAffine { xx: 1.0, yx: 0.0, xy: 0.0, yy: 1.0, dx: 0.0, dy: 0.0 }
+}
+
+priv fn glyf_affine_apply(a: GlyfAffine, x: f32, y: f32) -> (f32, f32) {
+    (a.xx * x + a.xy * y + a.dx, a.yx * x + a.yy * y + a.dy)
+}
+
+/// Composes `parent(child(p))`.
+priv fn glyf_affine_compose(parent: GlyfAffine, child: GlyfAffine) -> GlyfAffine {
+    GlyfAffine {
+        xx: parent.xx * child.xx + parent.xy * child.yx,
+        yx: parent.yx * child.xx + parent.yy * child.yx,
+        xy: parent.xx * child.xy + parent.xy * child.yy,
+        yy: parent.yx * child.xy + parent.yy * child.yy,
+        dx: parent.xx * child.dx + parent.xy * child.dy + parent.dx,
+        dy: parent.yx * child.dx + parent.yy * child.dy + parent.dy,
+    }
+}
+
+priv fn glyf_u16_be(buf: [u8], at: u64, glyph: u16) -> u16 fails { FontError } {
+    if at > buf.len() || buf.len() - at < 2 {
+        fail FontError.InvalidGlyph { glyph, msg: "truncated u16 in glyf" }
+    }
+    std.bytes.load_u16_be(buf, at)
+}
+
+priv fn glyf_i16_be(buf: [u8], at: u64, glyph: u16) -> i16 fails { FontError } {
+    let raw = glyf_u16_be(buf, at, glyph)?
+    if raw >= 32768 {
+        (raw.to_i32() - 65536).to_i16()
+    } else {
+        raw.to_i16()
+    }
+}
+
+priv fn glyf_f2dot14(buf: [u8], at: u64, glyph: u16) -> f32 fails { FontError } {
+    glyf_i16_be(buf, at, glyph)?.to_f32() / 16384.0
+}
+
+priv fn glyf_loca_span(face: FontFace, glyph_id: u16) -> (u64, u64) fails { FontError } {
+    let .Some(loca_r) = face.loca_range else {
+        fail FontError.MissingTable { tag: "loca" }
+    }
+    let .Some(glyf_r) = face.glyf_range else {
+        fail FontError.MissingTable { tag: "glyf" }
+    }
+    let gid = glyph_id.to_u64()
+    if gid >= face.metadata.num_glyphs.to_u64() {
+        fail FontError.InvalidGlyph { glyph: glyph_id, msg: "glyph id out of range" }
+    }
+    let data = face.data.view_of()
+    let loca_base = loca_r.offset.to_u64()
+    let loca_len = loca_r.length.to_u64()
+    let (start_off, end_off) = if face.head.index_to_loc_format == 0 {
+        if (gid + 2) * 2 > loca_len {
+            fail FontError.InvalidGlyph { glyph: glyph_id, msg: "short loca out of bounds" }
+        }
+        let s = std.bytes.load_u16_be(data, loca_base + gid * 2).to_u64() * 2
+        let e = std.bytes.load_u16_be(data, loca_base + (gid + 1) * 2).to_u64() * 2
+        (s, e)
+    } else if face.head.index_to_loc_format == 1 {
+        if (gid + 2) * 4 > loca_len {
+            fail FontError.InvalidGlyph { glyph: glyph_id, msg: "long loca out of bounds" }
+        }
+        let s = std.bytes.load_u32_be(data, loca_base + gid * 4).to_u64()
+        let e = std.bytes.load_u32_be(data, loca_base + (gid + 1) * 4).to_u64()
+        (s, e)
+    } else {
+        fail FontError.InvalidFormat { msg: "unsupported head.indexToLocFormat" }
+    }
+    if start_off > end_off || end_off > glyf_r.length.to_u64() {
+        fail FontError.InvalidGlyph { glyph: glyph_id, msg: "invalid glyf span in loca" }
+    }
+    (glyf_r.offset.to_u64() + start_off, glyf_r.offset.to_u64() + end_off)
+}
+
+priv fn decode_simple_glyf(
+    glyph_bytes: [u8],
+    glyph_id: u16,
+    num_contours: u64,
+    xform: GlyfAffine,
+    mut points: Vec<GlyfPoint>,
+    mut contour_ends: Vec<u32>,
+) fails { FontError } {
+    if num_contours == 0 { return }
+    let header_end = 10 + num_contours * 2
+    if header_end + 2 > glyph_bytes.len() {
+        fail FontError.InvalidGlyph { glyph: glyph_id, msg: "truncated simple glyph endPtsOfContours" }
+    }
+    let end_pts: Vec<u16> = Vec.with_capacity(num_contours)
+    let prev_end: u16 = 0
+    for c in 0..num_contours {
+        let ep = glyf_u16_be(glyph_bytes, 10 + c * 2, glyph_id)?
+        if c > 0 && ep < prev_end {
+            fail FontError.InvalidGlyph { glyph: glyph_id, msg: "non-monotonic contour end points" }
+        }
+        end_pts.push(ep)
+        prev_end = ep
+    }
+    let total_pts = end_pts[num_contours - 1].to_u64() + 1
+    if total_pts > MAX_GLYF_POINTS || points.len() + total_pts > MAX_GLYF_POINTS {
+        fail FontError.InvalidGlyph { glyph: glyph_id, msg: "glyph point count exceeds limit" }
+    }
+    let instr_len = glyf_u16_be(glyph_bytes, header_end, glyph_id)?.to_u64()
+    let pos = header_end + 2 + instr_len
+    if pos > glyph_bytes.len() {
+        fail FontError.InvalidGlyph { glyph: glyph_id, msg: "truncated glyph instructions" }
+    }
+
+    // Decode flags
+    let flags: Vec<u8> = Vec.with_capacity(total_pts)
+    while flags.len() < total_pts {
+        if pos >= glyph_bytes.len() {
+            fail FontError.InvalidGlyph { glyph: glyph_id, msg: "truncated glyf flags" }
+        }
+        let fl = glyph_bytes[pos]
+        pos += 1
+        flags.push(fl)
+        if (fl & 0x08u8) != 0 {
+            if pos >= glyph_bytes.len() {
+                fail FontError.InvalidGlyph { glyph: glyph_id, msg: "truncated glyf repeat count" }
+            }
+            let rep = glyph_bytes[pos].to_u64()
+            pos += 1
+            if flags.len() + rep > total_pts {
+                fail FontError.InvalidGlyph { glyph: glyph_id, msg: "glyf flag repeat overflows point count" }
+            }
+            for _ in 0..rep {
+                flags.push(fl)
+            }
+        }
+    }
+
+    // Decode delta X coordinates
+    let xs: Vec<i32> = Vec.with_capacity(total_pts)
+    let cur_x: i32 = 0
+    for i in 0..total_pts {
+        let fl = flags[i]
+        let x_short = (fl & 0x02u8) != 0
+        let x_same = (fl & 0x10u8) != 0
+        if x_short {
+            if pos >= glyph_bytes.len() {
+                fail FontError.InvalidGlyph { glyph: glyph_id, msg: "truncated glyf short x" }
+            }
+            let dx = glyph_bytes[pos].to_i32()
+            pos += 1
+            cur_x += if x_same { dx } else { -dx }
+        } else if !x_same {
+            let dx = glyf_i16_be(glyph_bytes, pos, glyph_id)?.to_i32()
+            pos += 2
+            cur_x += dx
+        }
+        xs.push(cur_x)
+    }
+
+    // Decode delta Y coordinates
+    let ys: Vec<i32> = Vec.with_capacity(total_pts)
+    let cur_y: i32 = 0
+    for i in 0..total_pts {
+        let fl = flags[i]
+        let y_short = (fl & 0x04u8) != 0
+        let y_same = (fl & 0x20u8) != 0
+        if y_short {
+            if pos >= glyph_bytes.len() {
+                fail FontError.InvalidGlyph { glyph: glyph_id, msg: "truncated glyf short y" }
+            }
+            let dy = glyph_bytes[pos].to_i32()
+            pos += 1
+            cur_y += if y_same { dy } else { -dy }
+        } else if !y_same {
+            let dy = glyf_i16_be(glyph_bytes, pos, glyph_id)?.to_i32()
+            pos += 2
+            cur_y += dy
+        }
+        ys.push(cur_y)
+    }
+
+    let base_pt = points.len().to_u32()
+    for i in 0..total_pts {
+        let (tx, ty) = glyf_affine_apply(xform, xs[i].to_f32(), ys[i].to_f32())
+        points.push(GlyfPoint {
+            x: tx,
+            y: ty,
+            on_curve: (flags[i] & 0x01u8) != 0,
+        })
+    }
+    for ep in end_pts {
+        contour_ends.push(base_pt + ep.to_u32())
+    }
+}
+
+priv fn decode_glyf_recursive(
+    face: FontFace,
+    glyph_id: u16,
+    xform: GlyfAffine,
+    depth: u32,
+    mut points: Vec<GlyfPoint>,
+    mut contour_ends: Vec<u32>,
+) fails { FontError } {
+    if depth > MAX_GLYF_COMPOSITE_DEPTH {
+        fail FontError.InvalidGlyph { glyph: glyph_id, msg: "composite glyph recursion depth exceeded" }
+    }
+    let (start_off, end_off) = glyf_loca_span(face, glyph_id)?
+    if start_off == end_off { return }
+    let data = face.data.view_of()
+    let glyph_bytes = data[start_off..end_off]
+    if glyph_bytes.len() < 10 {
+        fail FontError.InvalidGlyph { glyph: glyph_id, msg: "truncated glyf header" }
+    }
+    let num_contours = glyf_i16_be(glyph_bytes, 0, glyph_id)?
+    if num_contours >= 0 {
+        decode_simple_glyf(glyph_bytes, glyph_id, num_contours.to_u64(), xform, mut points, mut contour_ends)?
+        return
+    }
+
+    // Composite glyph (numberOfContours < 0)
+    let pos: u64 = 10
+    loop {
+        let cflags = glyf_u16_be(glyph_bytes, pos, glyph_id)?
+        let comp_gid = glyf_u16_be(glyph_bytes, pos + 2, glyph_id)?
+        pos += 4
+
+        let args_are_words = (cflags & 0x0001u16) != 0
+        let args_are_xy = (cflags & 0x0002u16) != 0
+        let have_scale = (cflags & 0x0008u16) != 0
+        let more_components = (cflags & 0x0020u16) != 0
+        let have_xy_scale = (cflags & 0x0040u16) != 0
+        let have_two_by_two = (cflags & 0x0080u16) != 0
+        let scaled_offset = (cflags & 0x0800u16) != 0
+        let unscaled_offset = (cflags & 0x1000u16) != 0
+
+        let arg1: i32 = 0
+        let arg2: i32 = 0
+        let uarg1: u32 = 0
+        let uarg2: u32 = 0
+        if args_are_words {
+            if args_are_xy {
+                arg1 = glyf_i16_be(glyph_bytes, pos, glyph_id)?.to_i32()
+                arg2 = glyf_i16_be(glyph_bytes, pos + 2, glyph_id)?.to_i32()
+            } else {
+                uarg1 = glyf_u16_be(glyph_bytes, pos, glyph_id)?.to_u32()
+                uarg2 = glyf_u16_be(glyph_bytes, pos + 2, glyph_id)?.to_u32()
+            }
+            pos += 4
+        } else {
+            if pos + 2 > glyph_bytes.len() {
+                fail FontError.InvalidGlyph { glyph: glyph_id, msg: "truncated composite args" }
+            }
+            if args_are_xy {
+                arg1 = glyph_bytes[pos].to_i8().to_i32()
+                arg2 = glyph_bytes[pos + 1].to_i8().to_i32()
+            } else {
+                uarg1 = glyph_bytes[pos].to_u32()
+                uarg2 = glyph_bytes[pos + 1].to_u32()
+            }
+            pos += 2
+        }
+
+        let xx: f32 = 1.0
+        let yx: f32 = 0.0
+        let xy: f32 = 0.0
+        let yy: f32 = 1.0
+        if have_scale {
+            let s = glyf_f2dot14(glyph_bytes, pos, glyph_id)?
+            xx = s
+            yy = s
+            pos += 2
+        } else if have_xy_scale {
+            xx = glyf_f2dot14(glyph_bytes, pos, glyph_id)?
+            yy = glyf_f2dot14(glyph_bytes, pos + 2, glyph_id)?
+            pos += 4
+        } else if have_two_by_two {
+            xx = glyf_f2dot14(glyph_bytes, pos, glyph_id)?
+            yx = glyf_f2dot14(glyph_bytes, pos + 2, glyph_id)?
+            xy = glyf_f2dot14(glyph_bytes, pos + 4, glyph_id)?
+            yy = glyf_f2dot14(glyph_bytes, pos + 6, glyph_id)?
+            pos += 8
+        }
+
+        if args_are_xy {
+            let raw_dx = arg1.to_f32()
+            let raw_dy = arg2.to_f32()
+            let use_scaled = scaled_offset && !unscaled_offset
+            let cdx = if use_scaled { xx * raw_dx + xy * raw_dy } else { raw_dx }
+            let cdy = if use_scaled { yx * raw_dx + yy * raw_dy } else { raw_dy }
+            let child_xf = GlyfAffine { xx, yx, xy, yy, dx: cdx, dy: cdy }
+            let combined = glyf_affine_compose(xform, child_xf)
+            decode_glyf_recursive(face, comp_gid, combined, depth + 1, mut points, mut contour_ends)?
+        } else {
+            // Anchor-point matching: decode child with linear part, then translate child point `uarg2`
+            // onto parent point `uarg1`.
+            let child_xf = GlyfAffine { xx, yx, xy, yy, dx: 0.0, dy: 0.0 }
+            let child_pts: Vec<GlyfPoint> = []
+            let child_ends: Vec<u32> = []
+            decode_glyf_recursive(face, comp_gid, child_xf, depth + 1, mut child_pts, mut child_ends)?
+            let p_idx = uarg1.to_u64()
+            let c_idx = uarg2.to_u64()
+            let shift_x: f32 = 0.0
+            let shift_y: f32 = 0.0
+            if p_idx < points.len() && c_idx < child_pts.len() {
+                // `points[p_idx]` is already in `xform` space; transform child point by `xform` linear+shift
+                let (cx_t, cy_t) = glyf_affine_apply(xform, child_pts[c_idx].x, child_pts[c_idx].y)
+                shift_x = points[p_idx].x - cx_t
+                shift_y = points[p_idx].y - cy_t
+            }
+            let base_pt = points.len().to_u32()
+            for pt in child_pts {
+                let (tx, ty) = glyf_affine_apply(xform, pt.x, pt.y)
+                points.push(GlyfPoint { x: tx + shift_x, y: ty + shift_y, on_curve: pt.on_curve })
+            }
+            for ce in child_ends {
+                contour_ends.push(base_pt + ce)
+            }
+        }
+
+        if !more_components { break }
+    }
+}
+
+priv fn emit_glyf_contour(pts: [GlyfPoint], start_idx: u64, end_idx: u64, mut ops: Vec<PathOp>) {
+    if end_idx < start_idx || end_idx >= pts.len() { return }
+    let count = end_idx - start_idx + 1
+    if count < 2 { return }
+    let first = pts[start_idx]
+    let last = pts[end_idx]
+
+    let start_x: f32 = 0.0
+    let start_y: f32 = 0.0
+    let iter_start = start_idx
+    let iter_end = end_idx
+    if first.on_curve {
+        start_x = first.x
+        start_y = first.y
+        iter_start = start_idx + 1
+    } else if last.on_curve {
+        start_x = last.x
+        start_y = last.y
+        iter_end = end_idx - 1
+    } else {
+        start_x = (last.x + first.x) * 0.5
+        start_y = (last.y + first.y) * 0.5
+    }
+
+    ops.push(PathOp.MoveTo { x: start_x, y: start_y })
+    let has_ctrl = false
+    let ctrl_x: f32 = 0.0
+    let ctrl_y: f32 = 0.0
+
+    let idx = iter_start
+    while idx <= iter_end {
+        let p = pts[idx]
+        if p.on_curve {
+            if has_ctrl {
+                ops.push(PathOp.QuadTo { cx: ctrl_x, cy: ctrl_y, x: p.x, y: p.y })
+                has_ctrl = false
+            } else {
+                ops.push(PathOp.LineTo { x: p.x, y: p.y })
+            }
+        } else {
+            if has_ctrl {
+                let mx = (ctrl_x + p.x) * 0.5
+                let my = (ctrl_y + p.y) * 0.5
+                ops.push(PathOp.QuadTo { cx: ctrl_x, cy: ctrl_y, x: mx, y: my })
+                ctrl_x = p.x
+                ctrl_y = p.y
+            } else {
+                ctrl_x = p.x
+                ctrl_y = p.y
+                has_ctrl = true
+            }
+        }
+        idx += 1
+    }
+
+    if has_ctrl {
+        ops.push(PathOp.QuadTo { cx: ctrl_x, cy: ctrl_y, x: start_x, y: start_y })
+    }
+    ops.push(PathOp.Close)
+}
+
+/// Extracts TrueType `glyf` vector `PathOp`s into `out_ops` and returns the exact tight `BBox`.
+pub fn extract_glyf_outline_into(
+    face: FontFace,
+    glyph_id: GlyphId,
+    mut out_ops: Vec<PathOp>,
+) -> Option<BBox> fails { FontError } {
+    out_ops.clear()
+    let points: Vec<GlyfPoint> = []
+    let contour_ends: Vec<u32> = []
+    decode_glyf_recursive(face, glyph_id.id, glyf_affine_identity(), 0, mut points, mut contour_ends)?
+    if points.is_empty() || contour_ends.is_empty() {
+        return .None
+    }
+    let start_idx: u64 = 0
+    for ce in contour_ends {
+        let end_idx = ce.to_u64()
+        emit_glyf_contour(points.view_of(), start_idx, end_idx, mut out_ops)
+        start_idx = end_idx + 1
+    }
+    tight_bbox_of_ops(out_ops.view_of())
+}
+
+/// Extracts a complete TrueType `glyf` `GlyphOutline` (ops, exact tight bbox, and horizontal metrics).
+pub fn extract_glyf_outline(face: FontFace, glyph_id: GlyphId) -> GlyphOutline fails { FontError } {
+    let ops: Vec<PathOp> = []
+    let bbox = extract_glyf_outline_into(face, glyph_id, mut ops)?
+    let hm = face.hmetrics(glyph_id)
+    GlyphOutline {
+        glyph_id,
+        ops,
+        bbox,
+        advance_width: hm.advance_width,
+        lsb: hm.lsb,
+    }
+}

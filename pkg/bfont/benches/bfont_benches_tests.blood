@@ -1,0 +1,92 @@
+/// Benchmarks and `@budget(max_heap_allocs: 0)` hot-path proofs for `bfont` and `bfont_shape`.
+namespace bfont.benches
+
+priv fn bench_read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "pkg/bfont/tests/fixtures/$name"
+    if std.sys.Fs.exists(p1)? {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = "tests/fixtures/$name"
+    std.sys.Fs.read(p2)?
+}
+
+/// Private test wrapper asserting zero heap allocations on a warm cached ASCII shaping call.
+@budget(max_heap_allocs: 0)
+priv fn bench_shape_warm_zero_alloc(
+    face_bytes: [u8],
+    text: str,
+    mut scratch_cps: Vec<u32>,
+    mut cache: bfont_shape.shape.PlanCache,
+    mut out: Vec<bfont_shape.ShapedGlyph>,
+) -> u64 {
+    bfont_shape.shape_into_buffer_cached_hit(face_bytes, text, mut scratch_cps, mut cache, mut out)
+    out.len()
+}
+
+/// Private test wrapper asserting zero heap allocations on `tight_bbox_of_ops`.
+@budget(max_heap_allocs: 0)
+priv fn bench_tight_bbox_zero_alloc(ops: [bfont.PathOp]) -> u64 {
+    if bfont.tight_bbox_of_ops(ops) is .Some(bb) {
+        if bb.max_x > bb.min_x { 1 } else { 0 }
+    } else {
+        0
+    }
+}
+
+test "warm PlanCache structured shaping allocates zero heap memory" {
+    provide { std.sys.Host } {
+        let data = bench_read_fixture("Inter-Regular.ttf")?
+        let cache = bfont_shape.shape.PlanCache {}
+        let scratch_cps: Vec<u32> = Vec.with_capacity(64)
+        let out: Vec<bfont_shape.ShapedGlyph> = Vec.with_capacity(64)
+        let text = "The quick brown fox jumps over the lazy dog"
+
+        // Warm PlanCache once
+        bfont_shape.shape_into_buffer_cached(
+            "inter",
+            data.view_of(),
+            0,
+            bfont_shape.default_config(),
+            text,
+            mut scratch_cps,
+            mut cache,
+            mut out,
+        )
+        assert out.len() == text.len()
+
+        // Subsequent calls on warm PlanCache perform 0 heap allocations
+        let n = bench_shape_warm_zero_alloc(data.view_of(), text, mut scratch_cps, mut cache, mut out)
+        assert n == text.len()
+    }
+}
+
+test "tight_bbox_of_ops executes with zero heap allocations on real TTF and CFF outlines" {
+    provide { std.sys.Host } {
+        let inter_bytes = bench_read_fixture("Inter-Regular.ttf")?
+        let inter = bfont.face_at(inter_bytes.view_of(), 0)?
+        let .Some(g_a) = inter.glyph_id(0x41u32) else { assert false; return }
+        let ol = inter.glyph_outline(g_a)?
+        assert bench_tight_bbox_zero_alloc(ol.ops.view_of()) == 1
+
+        let stix_bytes = bench_read_fixture("STIXTwoMath-Regular.otf")?
+        let stix = bfont.face_at(stix_bytes.view_of(), 0)?
+        let .Some(g_int) = stix.glyph_id(0x222Bu32) else { assert false; return }
+        let ol_cff = stix.glyph_outline(g_int)?
+        assert bench_tight_bbox_zero_alloc(ol_cff.ops.view_of()) == 1
+    }
+}
+
+/// Microbenchmark: tight bounding box evaluation over cubic/quadratic contours.
+pub fn bench_tight_bbox_cubic(mut b: std.perf.Bencher) -> u64 {
+    let ops: Vec<bfont.PathOp> = [
+        bfont.PathOp.MoveTo { x: 0.0, y: 0.0 },
+        bfont.PathOp.CubicTo { c1x: 10.0, c1y: 90.0, c2x: 90.0, c2y: 90.0, x: 100.0, y: 0.0 },
+        bfont.PathOp.QuadTo { cx: 50.0, cy: -40.0, x: 0.0, y: 0.0 },
+        bfont.PathOp.Close,
+    ]
+    let acc: u64 = 0
+    while b.step() {
+        acc += bench_tight_bbox_zero_alloc(ops.view_of())
+    }
+    acc
+}

@@ -1,0 +1,348 @@
+/// Pure `caps: []` in-memory `FontDatabase` with HashDoS-safe `std.SecureMap.with_key`,
+/// CSS generic 10-family fallback chains, weight/style resolution, and `bfont_shape` facade.
+namespace bfont
+
+/// Deterministic pure SipHash key used by `FontDatabase.new()` (`caps: []`, zero host RNG).
+const DEFAULT_DB_SIP_KEY: [u8; 16] = [
+    0x42u8, 0x46u8, 0x6Fu8, 0x6Eu8, 0x74u8, 0x53u8, 0x69u8, 0x70u8,
+    0x4Bu8, 0x65u8, 0x79u8, 0x30u8, 0x30u8, 0x32u8, 0x32u8, 0x21u8,
+]
+
+/// Pure in-memory font registry supporting WOFF/WOFF2/SFNT/TTC faces, CSS family resolution,
+/// outline extraction, and OpenType/AAT text shaping.
+pub struct FontDatabase {
+    priv faces: Vec<FontFace>
+    priv by_family: std.SecureMap<str, Vec<u32>>
+}
+
+/// Creates an empty pure `FontDatabase` using the default SipHash key (`caps: []`).
+pub fn FontDatabase.new() -> FontDatabase {
+    FontDatabase.with_key(std.crypto.SipKey.from_bytes(DEFAULT_DB_SIP_KEY))
+}
+
+/// Creates an empty `FontDatabase` with an explicit caller-supplied `SipKey`.
+pub fn FontDatabase.with_key(key: std.crypto.SipKey) -> FontDatabase {
+    FontDatabase {
+        faces: [],
+        by_family: std.SecureMap.with_key(key),
+    }
+}
+
+/// Returns the total number of registered font faces.
+pub fn FontDatabase.len(db: FontDatabase) -> u64 {
+    db.faces.len()
+}
+
+/// Returns `true` when no font faces have been registered.
+pub fn FontDatabase.is_empty(db: FontDatabase) -> bool {
+    db.faces.is_empty()
+}
+
+priv fn db_normalize_family(raw: str) -> str {
+    let trimmed = raw.trim()
+    let start: u64 = 0
+    let end = trimmed.len()
+    if end >= 2 {
+        let first = trimmed.byte(0)
+        let last = trimmed.byte(end - 1)
+        if (first == '"' && last == '"') || (first == '\'' && last == '\'') {
+            start = 1
+            end -= 1
+        }
+    }
+    let out = std.bytes.Bytes.with_capacity(end - start)
+    for i in start..end {
+        let b = trimmed.byte(i)
+        if b >= 'A' && b <= 'Z' {
+            out.push_byte(b + 32)
+        } else {
+            out.push_byte(b)
+        }
+    }
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+priv fn db_index_family(mut db: FontDatabase, family: str, face_id: u32) {
+    let key = db_normalize_family(family)
+    if key.is_empty() { return }
+    let slot = db.by_family.ensure_str(key, [])
+    db.by_family.push_at(slot, face_id)
+}
+
+/// Registers an already-parsed `FontFace` and returns its assigned `face_id`.
+pub fn FontDatabase.register_face(mut db: FontDatabase, move face: FontFace) -> u32 {
+    let face_id = db.faces.len().to_u32()
+    let primary = face.metadata.family.clone()
+    let legacy_id1 = (try read_name_id(face.data.view_of(), face.face_index, 1)).ok() ?? Option<str>.None
+    db.faces.push(move face)
+    db_index_family(mut db, primary, face_id)
+    if legacy_id1 is .Some(alt) {
+        if db_normalize_family(alt) != db_normalize_family(primary) {
+            db_index_family(mut db, alt, face_id)
+        }
+    }
+    face_id
+}
+
+/// Decodes WOFF/WOFF2/SFNT/TTC bytes and registers ALL faces present in the buffer.
+/// Returns the assigned `face_id` list in collection order.
+pub fn FontDatabase.register_bytes(mut db: FontDatabase, data: [u8]) -> Vec<u32> fails { FontError } {
+    let decoded = decode_font_bytes(data)?
+    let count = face_count(decoded.view_of())?
+    let ids: Vec<u32> = Vec.with_capacity(count.to_u64())
+    for i in 0..(count - 1) {
+        let face = face_from_decoded(decoded.clone(), i)?
+        ids.push(db.register_face(move face))
+    }
+    let last_face = face_from_decoded(move decoded, count - 1)?
+    ids.push(db.register_face(move last_face))
+    ids
+}
+
+/// Returns the 10-family CSS generic fallback chain for a generic CSS family name
+/// (`sans-serif`, `serif`, `monospace`, `cursive`, `fantasy`, `system-ui`, `ui-sans-serif`,
+/// `ui-serif`, `ui-monospace`, `math`), or an empty `Vec` if `generic` is not a CSS generic.
+pub fn generic_family_fallbacks(generic: str) -> Vec<str> {
+    let g = db_normalize_family(generic)
+    if g == "sans-serif" || g == "system-ui" || g == "ui-sans-serif" {
+        return [
+            "Inter",
+            "Helvetica Neue",
+            "Helvetica",
+            "Arial",
+            "Segoe UI",
+            "SF Pro Text",
+            "Roboto",
+            "Noto Sans",
+            "DejaVu Sans",
+            "Liberation Sans",
+        ]
+    }
+    if g == "serif" || g == "ui-serif" {
+        return [
+            "Georgia",
+            "Times New Roman",
+            "Times",
+            "Cambria",
+            "STIX Two Text",
+            "New York",
+            "Noto Serif",
+            "DejaVu Serif",
+            "Liberation Serif",
+            "KaTeX_Main",
+        ]
+    }
+    if g == "monospace" || g == "ui-monospace" {
+        return [
+            "JetBrains Mono",
+            "SF Mono",
+            "Cascadia Code",
+            "Consolas",
+            "Fira Code",
+            "Menlo",
+            "Monaco",
+            "DejaVu Sans Mono",
+            "Liberation Mono",
+            "Courier New",
+        ]
+    }
+    if g == "cursive" {
+        return [
+            "Pacifico",
+            "Apple Chancery",
+            "Snell Roundhand",
+            "Segoe Script",
+            "Bradley Hand",
+            "Brush Script MT",
+            "Comic Sans MS",
+            "URW Chancery L",
+            "Noto Serif",
+            "Inter",
+        ]
+    }
+    if g == "fantasy" {
+        return [
+            "Impact",
+            "Copperplate",
+            "Papyrus",
+            "Luminari",
+            "Chalkduster",
+            "Baskerville",
+            "Pacifico",
+            "Georgia",
+            "Inter",
+            "DejaVu Sans",
+        ]
+    }
+    if g == "math" {
+        return [
+            "STIX Two Math",
+            "Cambria Math",
+            "Latin Modern Math",
+            "KaTeX_Main",
+            "KaTeX_Math",
+            "Noto Sans Math",
+            "Libertinus Math",
+            "DejaVu Math TeX Gyre",
+            "Apple Symbols",
+            "Symbol",
+        ]
+    }
+    []
+}
+
+priv fn style_distance(requested: FontStyle, candidate: FontStyle) -> u32 {
+    if requested == candidate { return 0 }
+    match requested {
+        .Italic => if candidate is .Oblique { 1 } else { 2 }
+        .Oblique => if candidate is .Italic { 1 } else { 2 }
+        .Normal => if candidate is .Oblique { 1 } else { 2 }
+    }
+}
+
+priv fn weight_distance(requested: u16, candidate: u16) -> u32 {
+    let req = requested.to_i32()
+    let cand = candidate.to_i32()
+    let diff = if cand >= req { (cand - req).to_u32() } else { (req - cand).to_u32() }
+    // CSS Fonts 4 preference: weights < 400 prefer lighter, > 500 prefer heavier
+    if requested < 400 && candidate > requested {
+        diff + 1000
+    } else if requested > 500 && candidate < requested {
+        diff + 1000
+    } else {
+        diff
+    }
+}
+
+priv fn db_best_in_ids(db: FontDatabase, ids: [u32], weight: u16, style: FontStyle) -> Option<u32> {
+    let best_id: Option<u32> = .None
+    let best_score: u64 = std.u64.MAX
+    for id in ids {
+        let idx = id.to_u64()
+        if idx >= db.faces.len() { continue }
+        let meta = db.faces[idx].metadata
+        let s_dist = style_distance(style, meta.style).to_u64()
+        let w_dist = weight_distance(weight, meta.weight).to_u64()
+        let score = s_dist * 100_000 + w_dist
+        if score < best_score {
+            best_score = score
+            best_id = .Some(id)
+        }
+    }
+    best_id
+}
+
+priv fn db_resolve_single_family(db: FontDatabase, family: str, weight: u16, style: FontStyle) -> Option<u32> {
+    let key = db_normalize_family(family)
+    if key.is_empty() { return .None }
+    if db.by_family.get_view_str(key) is .Some(ids) {
+        if db_best_in_ids(db, ids.view_of(), weight, style) is .Some(found) {
+            return .Some(found)
+        }
+    }
+    let fallbacks = generic_family_fallbacks(key)
+    for fb in fallbacks {
+        let fb_key = db_normalize_family(fb)
+        if db.by_family.get_view_str(fb_key) is .Some(ids) {
+            if db_best_in_ids(db, ids.view_of(), weight, style) is .Some(found) {
+                return .Some(found)
+            }
+        }
+    }
+    if key == "monospace" || key == "ui-monospace" {
+        let mono_ids: Vec<u32> = []
+        for i in 0..db.faces.len() {
+            if db.faces[i].post is .Some(p) {
+                if p.is_fixed_pitch { mono_ids.push(i.to_u32()) }
+            }
+        }
+        if !mono_ids.is_empty() {
+            return db_best_in_ids(db, mono_ids.view_of(), weight, style)
+        }
+    }
+    .None
+}
+
+/// Resolves the best registered `face_id` matching CSS `families` (in priority order, expanding
+/// 10-family CSS generic fallbacks), `weight` (100..900), and `style`.
+pub fn FontDatabase.resolve(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+) -> Option<u32> {
+    for fam in families {
+        if db_resolve_single_family(db, fam, weight, style) is .Some(id) {
+            return .Some(id)
+        }
+    }
+    .None
+}
+
+/// Resolves `families` / `weight` / `style`, falling back to the first registered face if none match.
+pub fn FontDatabase.resolve_or_first(
+    db: FontDatabase,
+    families: [str],
+    weight: u16,
+    style: FontStyle,
+) -> Option<u32> {
+    if db.resolve(families, weight, style) is .Some(id) {
+        return .Some(id)
+    }
+    if db.faces.is_empty() { return .None }
+    .Some(0u32)
+}
+
+/// Borrows the registered `FontFace` for `face_id`.
+pub fn FontDatabase.face(db: FontDatabase, face_id: u32) -> Option<view FontFace> {
+    db.faces.get_view(face_id.to_u64())
+}
+
+/// Returns cloned `FontMetadata` for `face_id`.
+pub fn FontDatabase.metadata(db: FontDatabase, face_id: u32) -> Option<FontMetadata> {
+    if db.faces.get_view(face_id.to_u64()) is .Some(f) {
+        return .Some(f.metadata.clone())
+    }
+    .None
+}
+
+/// Extracts a glyph outline from `face_id`.
+pub fn FontDatabase.glyph_outline(
+    db: FontDatabase,
+    face_id: u32,
+    glyph_id: GlyphId,
+) -> GlyphOutline fails { FontError } {
+    let idx = face_id.to_u64()
+    if idx >= db.faces.len() {
+        fail FontError.InvalidFaceIndex { index: face_id, count: db.faces.len().to_u32() }
+    }
+    extract_glyph_outline(db.faces[idx], glyph_id)?
+}
+
+/// Shapes UTF-8 `text` directly into `out_glyphs` using the registered face `face_id`.
+pub fn FontDatabase.shape_text_into(
+    db: FontDatabase,
+    face_id: u32,
+    text: str,
+    config: bfont_shape.options.ShapeConfig,
+    mut out_glyphs: Vec<bfont_shape.ShapedGlyph>,
+) fails { FontError } {
+    let idx = face_id.to_u64()
+    if idx >= db.faces.len() {
+        fail FontError.InvalidFaceIndex { index: face_id, count: db.faces.len().to_u32() }
+    }
+    let f = db.faces[idx]
+    bfont_shape.shape_into_buffer(f.data.view_of(), f.face_index, config, text, mut out_glyphs)
+}
+
+/// High-level shaping facade returning structured `ShapedGlyph`s for `text` on `face_id`.
+pub fn FontDatabase.shape_text(
+    db: FontDatabase,
+    face_id: u32,
+    text: str,
+    config: bfont_shape.options.ShapeConfig,
+) -> Vec<bfont_shape.ShapedGlyph> fails { FontError } {
+    let out: Vec<bfont_shape.ShapedGlyph> = Vec.with_capacity(text.len())
+    db.shape_text_into(face_id, text, config, mut out)?
+    out
+}

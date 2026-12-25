@@ -1,5 +1,149 @@
 /// Pure-Blood OpenType and AAT shaping package (`bfont_shape`).
+/// Adapted from MIT-licensed `jpowersdev/bloodbuzz` (`caps: []`, safe Blood, zero FFI).
 namespace bfont_shape
 
 /// Package semantic version.
 pub const VERSION: str = "0.1.0"
+
+/// Structured output glyph produced directly by `shape_into_buffer` without text serialization.
+@derive(Copy, std.Eq, std.Show)
+pub struct ShapedGlyph {
+    pub glyph_id: u32
+    pub cluster: u32
+    pub codepoint: u32
+    pub flags: u32
+    pub x_advance: i32
+    pub y_advance: i32
+    pub x_offset: i32
+    pub y_offset: i32
+}
+
+/// Constructs a `ShapedGlyph` from raw `GlyphInfo` and `GlyphPosition` parts.
+pub fn ShapedGlyph.from_parts(
+    info: bfont_shape.buffer.GlyphInfo,
+    pos: bfont_shape.buffer.GlyphPosition,
+) -> ShapedGlyph {
+    ShapedGlyph {
+        glyph_id: info.glyph_id,
+        cluster: info.cluster,
+        codepoint: info.codepoint,
+        flags: info.flags,
+        x_advance: pos.x_advance,
+        y_advance: pos.y_advance,
+        x_offset: pos.x_offset,
+        y_offset: pos.y_offset,
+    }
+}
+
+/// Returns a default shaping configuration (`Direction.Invalid` auto-detects script/direction).
+pub fn default_config() -> bfont_shape.options.ShapeConfig {
+    bfont_shape.options.ShapeConfig {}
+}
+
+/// Parses an `hb-shape`-style options string into a `ShapeConfig`.
+pub fn parse_options(options_str: str) -> bfont_shape.options.ShapeConfig {
+    bfont_shape.options.parse_options(options_str)
+}
+
+/// Shapes UTF-8 `text` directly into `out_glyphs`, bypassing text serialization completely.
+pub fn shape_into_buffer(
+    face_bytes: [u8],
+    face_index: u32,
+    config: bfont_shape.options.ShapeConfig,
+    text: str,
+    mut out_glyphs: Vec<ShapedGlyph>,
+) {
+    let cps = bfont_shape.buffer.decode_utf8_codepoints(text)
+    let cache = bfont_shape.shape.PlanCache {}
+    let cfg = config.clone()
+    cfg.face_index = face_index
+    bfont_shape.shape.shape_codepoints_into_glyphs(
+        "",
+        face_bytes,
+        cps.view_of(),
+        move cfg,
+        false,
+        mut cache,
+        mut out_glyphs,
+    )
+}
+
+/// Shapes Unicode scalar values directly into `out_glyphs`, bypassing text serialization completely.
+pub fn shape_codepoints_into_buffer(
+    face_bytes: [u8],
+    face_index: u32,
+    config: bfont_shape.options.ShapeConfig,
+    codepoints: [u32],
+    mut out_glyphs: Vec<ShapedGlyph>,
+) {
+    let cache = bfont_shape.shape.PlanCache {}
+    let cfg = config.clone()
+    cfg.face_index = face_index
+    bfont_shape.shape.shape_codepoints_into_glyphs(
+        "",
+        face_bytes,
+        codepoints,
+        move cfg,
+        false,
+        mut cache,
+        mut out_glyphs,
+    )
+}
+
+/// Shapes UTF-8 `text` directly into `out_glyphs` using a caller-owned reusable `PlanCache`
+/// and `scratch_codepoints` buffer (zero heap allocation after warmup on plain runs).
+pub fn shape_into_buffer_cached(
+    font_key: str,
+    face_bytes: [u8],
+    face_index: u32,
+    config: bfont_shape.options.ShapeConfig,
+    text: str,
+    mut scratch_codepoints: Vec<u32>,
+    mut cache: bfont_shape.shape.PlanCache,
+    mut out_glyphs: Vec<ShapedGlyph>,
+) {
+    bfont_shape.buffer.decode_utf8_into(text, mut scratch_codepoints)
+    let cfg = config.clone()
+    cfg.face_index = face_index
+    bfont_shape.shape.shape_codepoints_into_glyphs(
+        font_key,
+        face_bytes,
+        scratch_codepoints.view_of(),
+        move cfg,
+        false,
+        mut cache,
+        mut out_glyphs,
+    )
+}
+
+/// Shapes UTF-8 `text` with a warm `PlanCache` (`cache.valid == true`) without cloning `ShapeConfig`.
+pub fn shape_into_buffer_cached_hit(
+    face_bytes: [u8],
+    text: str,
+    mut scratch_codepoints: Vec<u32>,
+    mut cache: bfont_shape.shape.PlanCache,
+    mut out_glyphs: Vec<ShapedGlyph>,
+) {
+    bfont_shape.buffer.decode_utf8_into(text, mut scratch_codepoints)
+    bfont_shape.shape.shape_codepoints_into_glyphs(
+        "",
+        face_bytes,
+        scratch_codepoints.view_of(),
+        bfont_shape.options.ShapeConfig {},
+        true,
+        mut cache,
+        mut out_glyphs,
+    )
+}
+
+/// Convenience helper returning a newly allocated `Vec<ShapedGlyph>` for `text`.
+pub fn shape_text(
+    face_bytes: [u8],
+    face_index: u32,
+    config: bfont_shape.options.ShapeConfig,
+    text: str,
+) -> Vec<ShapedGlyph> {
+    let out: Vec<ShapedGlyph> = Vec.with_capacity(text.len())
+    shape_into_buffer(face_bytes, face_index, config, text, mut out)
+    out
+}

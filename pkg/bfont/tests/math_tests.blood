@@ -1,0 +1,135 @@
+/// Tests for `BMathFont` (`math.tex.MathMetrics`, `has_exact_extents: true`) and `typeset_to_scene`
+/// lowering complex TeX formulas into exact vector `MathScene` outlines with zero OS font I/O.
+namespace bfont.tests
+
+priv fn math_read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "pkg/bfont/tests/fixtures/$name"
+    if std.sys.Fs.exists(p1)? {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = "tests/fixtures/$name"
+    std.sys.Fs.read(p2)?
+}
+
+test "BMathFont implements MathMetrics with has_exact_extents=true from exact CFF glyph bboxes" {
+    provide { std.sys.Host } {
+        let stix_bytes = math_read_fixture("STIXTwoMath-Regular.otf")?
+        let mfont = bfont.BMathFont.from_bytes(stix_bytes.view_of())?
+
+        let gm_a = math.tex.MathMetrics.glyph_metrics(mfont, 0x41u32) // 'A'
+        let gm_g = math.tex.MathMetrics.glyph_metrics(mfont, 0x67u32) // 'g'
+        let gm_int = math.tex.MathMetrics.glyph_metrics(mfont, 0x222Bu32) // integral
+
+        assert gm_a.has_exact_extents
+        assert gm_g.has_exact_extents
+        assert gm_int.has_exact_extents
+        assert gm_a.glyph_id != 0
+        assert gm_a.ascent > 0.6 && gm_a.descent < 0.05
+        assert gm_g.descent > 0.15
+        assert gm_int.ascent + gm_int.descent > 0.9
+
+        // Stretchy variants exist for '(' (U+0028) in STIX Two Math
+        let gm_lp = math.tex.MathMetrics.glyph_metrics(mfont, 0x28u32)
+        assert math.tex.MathMetrics.vert_variant_count(mfont, gm_lp.glyph_id) > 1
+    }
+}
+
+test "typeset_to_scene renders fractions, radicals, integrals, matrices, and stretchy delimiters by glyph_id" {
+    provide { std.sys.Host } {
+        let stix_bytes = math_read_fixture("STIXTwoMath-Regular.otf")?
+        let mfont = bfont.BMathFont.from_bytes(stix_bytes.view_of())?
+
+        let formulas: [str; 4] = [
+            "x = \\frac{-b \\pm \\sqrt{b^2 - 4ac}}{2a}",
+            "\\int_0^\\infty e^{-x^2}\\,dx = \\frac{\\sqrt{\\pi}}{2}",
+            "\\begin{pmatrix} 1 & 2 \\\\ 3 & 4 \\end{pmatrix}",
+            "\\left(\\frac{a + b}{c + d}\\right)",
+        ]
+        for tex in formulas {
+            let scene = bfont.typeset_to_scene(tex, true, 20.0, mfont)?
+            assert scene.width > 0.0
+            assert scene.height > 0.0
+            assert !scene.items.is_empty()
+            let glyph_count: u64 = 0
+            let non_empty_outlines: u64 = 0
+            for item in scene.items {
+                if item is .GlyphPath { ops, paint, .. } {
+                    glyph_count += 1
+                    if !ops.is_empty() { non_empty_outlines += 1 }
+                    assert paint == .CurrentColor
+                }
+            }
+            assert glyph_count > 0
+            assert non_empty_outlines > 0
+        }
+
+        // Verify stretchy delimiter strictly uses a larger variant/assembly glyph_id (not base '(')
+        let base_lp_gid = mfont.font.lookup_glyph(0x28u32)
+        let tall = bfont.typeset_to_scene("\\left(\\frac{a}{b}\\right)", true, 20.0, mfont)?
+        let found_non_base_delim = false
+        for item in tall.items {
+            if item is .GlyphPath { glyph_id, ops, .. } {
+                if glyph_id.id != base_lp_gid && !ops.is_empty() {
+                    if bfont.tight_bbox_of_ops(ops.view_of()) is .Some(bb) {
+                        if bb.max_y - bb.min_y > 22.0 {
+                            found_non_base_delim = true
+                        }
+                    }
+                }
+            }
+        }
+        assert found_non_base_delim
+    }
+}
+
+test "typeset_to_scene supports \\text runs, \\color, \\cancel, and AXIS/OVERSHOOT padding" {
+    provide { std.sys.Host } {
+        let stix_bytes = math_read_fixture("STIXTwoMath-Regular.otf")?
+        let mfont = bfont.BMathFont.from_bytes(stix_bytes.view_of())?
+
+        // Text run shaped via bfont_shape into vector PathOps
+        let text_scene = bfont.typeset_to_scene("x^2 \\text{ for } x > 0", true, 16.0, mfont)?
+        let saw_text_run = false
+        for item in text_scene.items {
+            if item is .TextRun { glyphs, ops, .. } {
+                assert !glyphs.is_empty()
+                assert !ops.is_empty()
+                saw_text_run = true
+            }
+        }
+        assert saw_text_run
+
+        // \color sets MathPaint.Rgba while surrounding items remain CurrentColor
+        let col_scene = bfont.typeset_to_scene("a + \\color{red}{b^2}", false, 16.0, mfont)?
+        let saw_red = false
+        let saw_current = false
+        for item in col_scene.items {
+            if item is .GlyphPath { paint, .. } {
+                if paint == bfont.MathPaint.CurrentColor { saw_current = true }
+                if paint is .Rgba { r, .. } {
+                    if r > 200 { saw_red = true }
+                }
+            }
+        }
+        assert saw_current
+        assert saw_red
+
+        // Inline AXIS = 0.25 em symmetry: ascent - 0.25*size == descent + 0.25*size
+        let axis_pt = bfont.MATH_AXIS_EM * 16.0
+        let diff = (col_scene.ascent - axis_pt) - (col_scene.descent + axis_pt)
+        let abs_diff = if diff < 0.0 { -diff } else { diff }
+        assert abs_diff < 0.01
+
+        // \cancel and \xcancel emit diagonal MathSceneItem.Line strokes
+        let cancel_scene = bfont.typeset_to_scene("\\cancel{x + 1} + \\xcancel{y}", true, 18.0, mfont)?
+        let line_count: u64 = 0
+        for item in cancel_scene.items {
+            if item is .Line { x0, x1, thickness, .. } {
+                assert x1 > x0
+                assert thickness > 0.0
+                line_count += 1
+            }
+        }
+        assert line_count == 3
+    }
+}

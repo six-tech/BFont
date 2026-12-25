@@ -1,0 +1,135 @@
+/// WOFF 1.0 / WOFF 2.0 container detection, pre-decode DoS ceilings, and SFNT/TTC passthrough.
+namespace bfont
+
+/// Maximum expansion ratio permitted for WOFF 2.0 (`totalSfntSize <= 100 * compressed_len`).
+pub const MAX_WOFF2_RATIO: u64 = 100
+
+priv fn woff_read_u16_be(data: [u8], at: u64) -> u16 {
+    std.bytes.load_u16_be(data, at)
+}
+
+priv fn woff_read_u32_be(data: [u8], at: u64) -> u32 {
+    std.bytes.load_u32_be(data, at)
+}
+
+/// Returns `true` if `data` starts with the WOFF 1.0 signature (`wOFF`).
+pub fn is_woff1(data: [u8]) -> bool {
+    data.len() >= 4 && woff_read_u32_be(data, 0) == 0x774F_4646u32
+}
+
+/// Returns `true` if `data` starts with the WOFF 2.0 signature (`wOF2`).
+pub fn is_woff2(data: [u8]) -> bool {
+    data.len() >= 4 && woff_read_u32_be(data, 0) == 0x774F_4632u32
+}
+
+/// Returns `true` if `data` starts with either a WOFF 1.0 (`wOFF`) or WOFF 2.0 (`wOF2`) signature.
+pub fn is_woff(data: [u8]) -> bool {
+    is_woff1(data) || is_woff2(data)
+}
+
+/// Returns `true` if `data` starts with a raw SFNT (`0x00010000`, `OTTO`, `true`, `typ1`) or TTC (`ttcf`) signature.
+pub fn is_sfnt_or_ttc(data: [u8]) -> bool {
+    if data.len() < 4 { return false }
+    let sig = woff_read_u32_be(data, 0)
+    sig == 0x0001_0000u32
+        || sig == 0x4F54_544Fu32
+        || sig == 0x7472_7565u32
+        || sig == 0x7479_7031u32
+        || sig == 0x7474_6366u32
+}
+
+/// Enforces pre-decode DoS ceilings on a WOFF 1.0 container before decompression:
+/// - `totalSfntSize <= MAX_WOFF_TABLES` (128 MiB)
+/// - every table satisfies `comp_len <= orig_len`
+/// - sum of all table `orig_len` values `<= MAX_WOFF_TABLES` (128 MiB).
+/// Returns the declared uncompressed table byte sum.
+pub fn validate_woff1_limits(data: [u8]) -> u64 fails { FontError } {
+    if data.len() < 44 || !is_woff1(data) {
+        fail FontError.InvalidFormat { msg: "truncated or invalid WOFF1 header" }
+    }
+    let num_tables = woff_read_u16_be(data, 12).to_u64()
+    if num_tables == 0 {
+        fail FontError.InvalidFormat { msg: "WOFF1 declares zero tables" }
+    }
+    let dir_bytes = num_tables * 20
+    if dir_bytes > data.len() - 44 {
+        fail FontError.InvalidFormat { msg: "truncated WOFF1 table directory" }
+    }
+    let total_sfnt = woff_read_u32_be(data, 16).to_u64()
+    if total_sfnt > MAX_WOFF_TABLES {
+        fail FontError.TableOverflow { declared: total_sfnt, limit: MAX_WOFF_TABLES }
+    }
+    let sum: u64 = 0
+    for i in 0..num_tables {
+        let at = 44 + i * 20
+        let comp_len = woff_read_u32_be(data, at + 8).to_u64()
+        let orig_len = woff_read_u32_be(data, at + 12).to_u64()
+        if comp_len > orig_len {
+            fail FontError.InvalidFormat { msg: "WOFF1 table comp_len exceeds orig_len" }
+        }
+        if orig_len > MAX_WOFF_TABLES - sum {
+            fail FontError.TableOverflow { declared: sum + orig_len, limit: MAX_WOFF_TABLES }
+        }
+        sum += orig_len
+    }
+    sum
+}
+
+/// Enforces pre-decode DoS ceilings on a WOFF 2.0 container before Brotli decompression:
+/// - `totalSfntSize <= MAX_WOFF_TABLES` (128 MiB)
+/// - `totalSfntSize <= MAX_WOFF2_RATIO * compressed_len` (`100x` ratio against both declared
+///   `totalCompressedSize` and total input byte length).
+/// Returns the declared `totalSfntSize`.
+pub fn validate_woff2_limits(data: [u8]) -> u64 fails { FontError } {
+    if data.len() < 48 || !is_woff2(data) {
+        fail FontError.InvalidFormat { msg: "truncated or invalid WOFF2 header" }
+    }
+    let num_tables = woff_read_u16_be(data, 12).to_u64()
+    if num_tables == 0 {
+        fail FontError.InvalidFormat { msg: "WOFF2 declares zero tables" }
+    }
+    let total_sfnt = woff_read_u32_be(data, 16).to_u64()
+    let total_compressed = woff_read_u32_be(data, 20).to_u64()
+    if total_sfnt > MAX_WOFF_TABLES {
+        fail FontError.TableOverflow { declared: total_sfnt, limit: MAX_WOFF_TABLES }
+    }
+    if total_compressed == 0 {
+        fail FontError.InvalidFormat { msg: "WOFF2 declares zero compressed size" }
+    }
+    let eff_compressed = if total_compressed < data.len() { total_compressed } else { data.len() }
+    if eff_compressed <= std.u64.MAX / MAX_WOFF2_RATIO && total_sfnt > eff_compressed * MAX_WOFF2_RATIO {
+        fail FontError.RatioExceeded { declared: total_sfnt, compressed: eff_compressed }
+    }
+    if data.len() <= std.u64.MAX / MAX_WOFF2_RATIO && total_sfnt > data.len() * MAX_WOFF2_RATIO {
+        fail FontError.RatioExceeded { declared: total_sfnt, compressed: data.len() }
+    }
+    total_sfnt
+}
+
+/// Transparently decodes WOFF 1.0 or WOFF 2.0 font containers into raw SFNT bytes while enforcing
+/// DoS ceilings, or passes through raw `.ttf`, `.otf`, and `.ttc` bytes unchanged.
+pub fn decode_font_bytes(data: [u8]) -> Vec<u8> fails { FontError } {
+    if data.len() < 4 {
+        fail FontError.InvalidFormat { msg: "font input shorter than 4 bytes" }
+    }
+    if is_woff1(data) {
+        let _ = validate_woff1_limits(data)?
+        let out = woff.decode_woff1(data) catch {
+            e => fail FontError.DecompressFailed { msg: e.message() }
+        }
+        return out
+    }
+    if is_woff2(data) {
+        let _ = validate_woff2_limits(data)?
+        let out = woff.decode_woff2(data) catch {
+            e => fail FontError.DecompressFailed { msg: e.message() }
+        }
+        return out
+    }
+    if is_sfnt_or_ttc(data) {
+        let out = std.bytes.Bytes.with_capacity(data.len())
+        out.push_bytes(data)
+        return std.bytes.Bytes.into_vec(move out)
+    }
+    fail FontError.InvalidFormat { msg: "unrecognized font file signature" }
+}

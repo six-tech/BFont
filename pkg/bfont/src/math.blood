@@ -1,0 +1,692 @@
+/// Pure-Blood `pkg/math/tex` bridge: `BMathFont` (`math.tex.MathMetrics` with `has_exact_extents: true`)
+/// and `typeset_to_scene` lowering `MathBox` items strictly by `glyph_id` into vector `MathScene` outlines.
+namespace bfont
+
+/// Math axis height above baseline in ems (`0.25 em`, matching KaTeX/TeX inline vertical alignment).
+pub const MATH_AXIS_EM: f32 = 0.25
+
+/// Vertical overshoot padding in ems (`0.05 em`) preventing round glyph clipping.
+pub const MATH_OVERSHOOT_EM: f32 = 0.05
+
+/// Typed failure modes for TeX math font loading and typesetting.
+@derive(std.Eq, std.Show)
+pub enum MathError {
+    Font { error: FontError }
+    MathTable { error: math.tex.FontError }
+    Tex { error: math.tex.Error }
+}
+
+/// Fill/stroke paint for lowered math primitives (`CurrentColor` inherits surrounding text color).
+@derive(Copy, std.Eq, std.Show)
+pub enum MathPaint {
+    CurrentColor
+    Rgba { r: u8, g: u8, b: u8, a: u8 }
+}
+
+/// One vector primitive lowered from a `math.tex.PlacedItem` (baseline-relative y-up coordinates in pt).
+@derive(std.Eq, std.Show)
+pub enum MathSceneItem {
+    GlyphPath {
+        glyph_id: GlyphId
+        x: f32
+        y: f32
+        scale: f32
+        ops: Vec<PathOp>
+        paint: MathPaint
+    }
+    Rule {
+        x: f32
+        y: f32
+        width: f32
+        height: f32
+        paint: MathPaint
+    }
+    Line {
+        x0: f32
+        y0: f32
+        x1: f32
+        y1: f32
+        thickness: f32
+        paint: MathPaint
+    }
+    TextRun {
+        text: str
+        x: f32
+        y: f32
+        size: f32
+        glyphs: Vec<bfont_shape.ShapedGlyph>
+        ops: Vec<PathOp>
+        paint: MathPaint
+    }
+}
+
+/// Vector scene produced by `typeset_to_scene`, ready for canvas/SVG rendering with zero OS font I/O.
+@derive(std.Eq, std.Show)
+pub struct MathScene {
+    pub width: f32
+    pub height: f32
+    pub ascent: f32
+    pub descent: f32
+    pub axis: f32
+    pub baseline_y: f32
+    pub items: Vec<MathSceneItem>
+}
+
+/// OpenType `MATH` font combining `math.tex.MathFont` with `bfont.FontFace` exact tight glyph outlines.
+pub struct BMathFont {
+    pub font: math.tex.MathFont
+    pub face: FontFace
+}
+
+/// Loads a `BMathFont` from raw `.otf`, `.ttf`, `.woff`, or `.woff2` bytes containing an OpenType `MATH` table.
+pub fn BMathFont.from_bytes(data: [u8]) -> BMathFont fails { MathError } {
+    let face = face_at(data, 0) catch { e => fail MathError.Font { error: e } }
+    BMathFont.from_face(move face)?
+}
+
+/// Wraps an already-parsed `FontFace` into a `BMathFont` by parsing its OpenType `MATH` v1.0 table.
+pub fn BMathFont.from_face(move face: FontFace) -> BMathFont fails { MathError } {
+    let mf = math.tex.parse_font(face.data.view_of()) catch {
+        e => fail MathError.MathTable { error: e }
+    }
+    BMathFont { font: move mf, face: move face }
+}
+
+priv fn exact_glyph_bbox(face: FontFace, glyph_id: u16) -> Option<BBox> {
+    let ops: Vec<PathOp> = []
+    (try extract_glyph_outline_into(face, GlyphId { id: glyph_id }, mut ops)).ok() ?? Option<BBox>.None
+}
+
+impl math.tex.MathMetrics for BMathFont {
+    fn constants(m: BMathFont) -> math.tex.MathConstants {
+        m.font.math.clone()
+    }
+
+    fn glyph_metrics(m: BMathFont, codepoint: u32) -> math.tex.GlyphMetrics {
+        let gid = m.font.lookup_glyph(codepoint)
+        m.glyph_metrics_by_id(gid, codepoint)
+    }
+
+    fn glyph_metrics_by_id(m: BMathFont, glyph_id: u16, fallback_cp: u32) -> math.tex.GlyphMetrics {
+        let fb = math.tex.fallback_glyph_metrics(fallback_cp)
+        let upem = if m.font.units_per_em > 0 { m.font.units_per_em.to_f32() } else { 1000.0 }
+        let adv = if glyph_id != 0 { m.font.advance_width(glyph_id) } else { fb.advance }
+        let ic = if glyph_id != 0 { m.font.italic_correction(glyph_id) } else { fb.italic_correction }
+        let accent = if glyph_id != 0 { m.font.top_accent(glyph_id) ?? (adv * 0.5) } else { adv * 0.5 }
+        let asc = fb.ascent
+        let desc = fb.descent
+        if glyph_id != 0 {
+            if exact_glyph_bbox(m.face, glyph_id) is .Some(bb) {
+                let b_asc = bb.max_y / upem
+                let b_desc = (-bb.min_y) / upem
+                asc = if b_asc > 0.0 { b_asc } else { 0.0 }
+                desc = if b_desc > 0.0 { b_desc } else { 0.0 }
+            } else {
+                // Empty outline (e.g. space glyph): zero ink ascent/descent
+                asc = 0.0
+                desc = 0.0
+            }
+        }
+        math.tex.GlyphMetrics {
+            glyph_id,
+            advance: adv,
+            ascent: asc,
+            descent: desc,
+            italic_correction: ic,
+            accent_attachment: accent,
+            has_exact_extents: true,
+        }
+    }
+
+    fn text_metrics(m: BMathFont, text: str) -> math.tex.TextMetrics {
+        let upem = if m.font.units_per_em > 0 { m.font.units_per_em.to_f32() } else { 1000.0 }
+        let shaped = bfont_shape.shape_text(m.face.data.view_of(), m.face.face_index, bfont_shape.default_config(), text)
+        let width_units: f32 = 0.0
+        let max_asc: f32 = 0.0
+        let max_desc: f32 = 0.0
+        let any_ink = false
+        for g in shaped {
+            width_units += g.x_advance.to_f32()
+            if g.glyph_id > 0 && g.glyph_id <= 65535 {
+                if exact_glyph_bbox(m.face, g.glyph_id.to_u16()) is .Some(bb) {
+                    let a = (bb.max_y + g.y_offset.to_f32()) / upem
+                    let d = (-(bb.min_y + g.y_offset.to_f32())) / upem
+                    if a > max_asc { max_asc = a }
+                    if d > max_desc { max_desc = d }
+                    any_ink = true
+                }
+            }
+        }
+        let asc = if any_ink {
+            max_asc
+        } else if m.font.ascender > 0 {
+            m.font.ascender.to_f32() / upem
+        } else {
+            0.68
+        }
+        let desc = if any_ink {
+            max_desc
+        } else if m.font.descender < 0 {
+            (0 - m.font.descender.to_i32()).to_f32() / upem
+        } else {
+            0.22
+        }
+        math.tex.TextMetrics { width: width_units / upem, ascent: asc, descent: desc }
+    }
+
+    fn min_connector_overlap(m: BMathFont) -> f32 {
+        m.font.min_connector_overlap
+    }
+
+    fn vert_variant_count(m: BMathFont, glyph_id: u16) -> u64 {
+        math.tex.MathMetrics.vert_variant_count(m.font, glyph_id)
+    }
+
+    fn vert_variant(m: BMathFont, glyph_id: u16, index: u64) -> Option<math.tex.GlyphVariantRecord> {
+        math.tex.MathMetrics.vert_variant(m.font, glyph_id, index)
+    }
+
+    fn vert_assembly_info(m: BMathFont, glyph_id: u16) -> Option<math.tex.AssemblyInfo> {
+        math.tex.MathMetrics.vert_assembly_info(m.font, glyph_id)
+    }
+
+    fn vert_assembly_part(m: BMathFont, glyph_id: u16, index: u64) -> Option<math.tex.GlyphPartRecord> {
+        math.tex.MathMetrics.vert_assembly_part(m.font, glyph_id, index)
+    }
+}
+
+priv fn math_paint_from_box(math_box: math.tex.MathBox, index: u64) -> MathPaint {
+    let _ = math_box
+    let _ = index
+    .CurrentColor
+}
+
+priv fn append_transformed_ops(
+    raw_ops: [PathOp],
+    ox: f32,
+    oy: f32,
+    scale: f32,
+    mut out: Vec<PathOp>,
+) {
+    for op in raw_ops {
+        match op {
+            .MoveTo { x, y } => {
+                out.push(PathOp.MoveTo { x: ox + x * scale, y: oy + y * scale })
+            }
+            .LineTo { x, y } => {
+                out.push(PathOp.LineTo { x: ox + x * scale, y: oy + y * scale })
+            }
+            .QuadTo { cx, cy, x, y } => {
+                out.push(PathOp.QuadTo {
+                    cx: ox + cx * scale,
+                    cy: oy + cy * scale,
+                    x: ox + x * scale,
+                    y: oy + y * scale,
+                })
+            }
+            .CubicTo { c1x, c1y, c2x, c2y, x, y } => {
+                out.push(PathOp.CubicTo {
+                    c1x: ox + c1x * scale,
+                    c1y: oy + c1y * scale,
+                    c2x: ox + c2x * scale,
+                    c2y: oy + c2y * scale,
+                    x: ox + x * scale,
+                    y: oy + y * scale,
+                })
+            }
+            .Close => {
+                out.push(PathOp.Close)
+            }
+        }
+    }
+}
+
+/// Lowers an already-laid-out `math.tex.MathBox` into a vector `MathScene`.
+/// Every `PlacedItem.Glyph` is extracted strictly by `glyph_id` (preserving stretchy variants
+/// and assembly parts), `PlacedItem.Text` runs are shaped via `bfont_shape`, and box bounds apply
+/// `MATH_AXIS_EM = 0.25 em` inline centering + `MATH_OVERSHOOT_EM = 0.05 em` vertical padding.
+pub fn lower_math_box_to_scene(
+    math_box: math.tex.MathBox,
+    display: bool,
+    font_size: f32,
+    font: BMathFont,
+) -> MathScene fails { FontError } {
+    let upem = if font.face.head.units_per_em > 0 { font.face.head.units_per_em.to_f32() } else { 1000.0 }
+    let overshoot = MATH_OVERSHOOT_EM * font_size
+    let axis_em = MATH_AXIS_EM * font_size
+    let (above, below) = if display {
+        (math_box.height + overshoot, math_box.depth + overshoot)
+    } else {
+        let a_top = math_box.height - axis_em
+        let a_bot = math_box.depth + axis_em
+        let half = (if a_top > a_bot { a_top } else { a_bot }) + overshoot
+        (half + axis_em, half - axis_em)
+    }
+
+    let items: Vec<MathSceneItem> = Vec.with_capacity(math_box.items.len())
+    let scratch_raw: Vec<PathOp> = []
+    for i in 0..math_box.items.len() {
+        let paint = math_paint_from_box(math_box, i)
+        match math_box.items[i] {
+            .Glyph { x, y, size, codepoint, glyph_id } => {
+                let resolved_gid = if glyph_id != 0 {
+                    GlyphId { id: glyph_id }
+                } else {
+                    font.face.glyph_id(codepoint) ?? GlyphId { id: 0 }
+                }
+                let scale = size / upem
+                let _ = extract_glyph_outline_into(font.face, resolved_gid, mut scratch_raw)?
+                let transformed: Vec<PathOp> = Vec.with_capacity(scratch_raw.len())
+                append_transformed_ops(scratch_raw.view_of(), x, y, scale, mut transformed)
+                items.push(MathSceneItem.GlyphPath {
+                    glyph_id: resolved_gid,
+                    x,
+                    y,
+                    scale,
+                    ops: move transformed,
+                    paint,
+                })
+            }
+            .Rule { x, y, width, height } => {
+                items.push(MathSceneItem.Rule { x, y, width, height, paint })
+            }
+            .Text { x, y, size, byte_off, byte_len } => {
+                let sub = math_box.text_at(byte_off, byte_len) ?? ""
+                let glyphs = bfont_shape.shape_text(
+                    font.face.data.view_of(),
+                    font.face.face_index,
+                    bfont_shape.default_config(),
+                    sub,
+                )
+                let scale = size / upem
+                let run_ops: Vec<PathOp> = []
+                let pen_x = x
+                for g in glyphs {
+                    if g.glyph_id > 0 && g.glyph_id <= 65535 {
+                        let _ = extract_glyph_outline_into(font.face, GlyphId { id: g.glyph_id.to_u16() }, mut scratch_raw)?
+                        let gx = pen_x + g.x_offset.to_f32() * scale
+                        let gy = y + g.y_offset.to_f32() * scale
+                        append_transformed_ops(scratch_raw.view_of(), gx, gy, scale, mut run_ops)
+                    }
+                    pen_x += g.x_advance.to_f32() * scale
+                }
+                items.push(MathSceneItem.TextRun {
+                    text: sub,
+                    x,
+                    y,
+                    size,
+                    glyphs,
+                    ops: move run_ops,
+                    paint,
+                })
+            }
+        }
+    }
+
+    MathScene {
+        width: math_box.width,
+        height: above + below,
+        ascent: above,
+        descent: below,
+        axis: math_box.axis,
+        baseline_y: above,
+        items,
+    }
+}
+
+priv fn parse_hex_digit(b: u8) -> Option<u8> {
+    if b >= '0' && b <= '9' { return .Some(b - '0') }
+    if b >= 'a' && b <= 'f' { return .Some(b - 'a' + 10) }
+    if b >= 'A' && b <= 'F' { return .Some(b - 'A' + 10) }
+    .None
+}
+
+priv fn parse_hex_byte(hi: u8, lo: u8) -> Option<u8> {
+    let .Some(h) = parse_hex_digit(hi) else { return .None }
+    let .Some(l) = parse_hex_digit(lo) else { return .None }
+    .Some((h << 4) | l)
+}
+
+priv fn parse_math_color(raw: str) -> Option<MathPaint> {
+    let s = raw.trim()
+    if s.is_empty() { return .None }
+    if s.byte(0) == '#' {
+        if s.len() == 4 {
+            let .Some(r) = parse_hex_digit(s.byte(1)) else { return .None }
+            let .Some(g) = parse_hex_digit(s.byte(2)) else { return .None }
+            let .Some(b) = parse_hex_digit(s.byte(3)) else { return .None }
+            return .Some(MathPaint.Rgba { r: r * 17, g: g * 17, b: b * 17, a: 255 })
+        }
+        if s.len() == 7 {
+            let .Some(r) = parse_hex_byte(s.byte(1), s.byte(2)) else { return .None }
+            let .Some(g) = parse_hex_byte(s.byte(3), s.byte(4)) else { return .None }
+            let .Some(b) = parse_hex_byte(s.byte(5), s.byte(6)) else { return .None }
+            return .Some(MathPaint.Rgba { r, g, b, a: 255 })
+        }
+        if s.len() == 9 {
+            let .Some(r) = parse_hex_byte(s.byte(1), s.byte(2)) else { return .None }
+            let .Some(g) = parse_hex_byte(s.byte(3), s.byte(4)) else { return .None }
+            let .Some(b) = parse_hex_byte(s.byte(5), s.byte(6)) else { return .None }
+            let .Some(a) = parse_hex_byte(s.byte(7), s.byte(8)) else { return .None }
+            return .Some(MathPaint.Rgba { r, g, b, a })
+        }
+        return .None
+    }
+    if s == "black" { return .Some(MathPaint.Rgba { r: 0, g: 0, b: 0, a: 255 }) }
+    if s == "white" { return .Some(MathPaint.Rgba { r: 255, g: 255, b: 255, a: 255 }) }
+    if s == "red" { return .Some(MathPaint.Rgba { r: 220, g: 38, b: 38, a: 255 }) }
+    if s == "green" { return .Some(MathPaint.Rgba { r: 22, g: 163, b: 74, a: 255 }) }
+    if s == "blue" { return .Some(MathPaint.Rgba { r: 37, g: 99, b: 235, a: 255 }) }
+    if s == "orange" { return .Some(MathPaint.Rgba { r: 234, g: 88, b: 12, a: 255 }) }
+    if s == "purple" { return .Some(MathPaint.Rgba { r: 147, g: 51, b: 234, a: 255 }) }
+    if s == "gray" || s == "grey" { return .Some(MathPaint.Rgba { r: 107, g: 114, b: 128, a: 255 }) }
+    if s == "cyan" { return .Some(MathPaint.Rgba { r: 8, g: 145, b: 178, a: 255 }) }
+    if s == "magenta" { return .Some(MathPaint.Rgba { r: 192, g: 38, b: 211, a: 255 }) }
+    .None
+}
+
+/// Finds matching `}` for `{` at `open_pos`, returning the index of `}` or `.None`.
+priv fn find_braced_group(s: str, open_pos: u64) -> Option<u64> {
+    if open_pos >= s.len() || s.byte(open_pos) != '{' { return .None }
+    let depth: u64 = 1
+    let i = open_pos + 1
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == '\\' && i + 1 < s.len() {
+            i += 2
+            continue
+        }
+        if b == '{' {
+            depth += 1
+        } else if b == '}' {
+            depth -= 1
+            if depth == 0 { return .Some(i) }
+        }
+        i += 1
+    }
+    .None
+}
+
+priv fn skip_ascii_ws(s: str, start: u64) -> u64 {
+    let i = start
+    while i < s.len() {
+        let b = s.byte(i)
+        if b == ' ' || b == '\t' || b == '\n' || b == '\r' { i += 1 } else { break }
+    }
+    i
+}
+
+priv fn shift_scene_item(move item: MathSceneItem, dx: f32, paint_override: Option<MathPaint>) -> MathSceneItem {
+    match move item {
+        .GlyphPath { glyph_id, x, y, scale, ops, paint } => {
+            let shifted_ops: Vec<PathOp> = Vec.with_capacity(ops.len())
+            for op in ops {
+                match op {
+                    .MoveTo { x: px, y: py } => shifted_ops.push(PathOp.MoveTo { x: px + dx, y: py })
+                    .LineTo { x: px, y: py } => shifted_ops.push(PathOp.LineTo { x: px + dx, y: py })
+                    .QuadTo { cx, cy, x: px, y: py } => shifted_ops.push(PathOp.QuadTo { cx: cx + dx, cy, x: px + dx, y: py })
+                    .CubicTo { c1x, c1y, c2x, c2y, x: px, y: py } => shifted_ops.push(PathOp.CubicTo { c1x: c1x + dx, c1y, c2x: c2x + dx, c2y, x: px + dx, y: py })
+                    .Close => shifted_ops.push(PathOp.Close)
+                }
+            }
+            let p = if paint_override is .Some(po) { po } else { paint }
+            MathSceneItem.GlyphPath { glyph_id, x: x + dx, y, scale, ops: move shifted_ops, paint: p }
+        }
+        .Rule { x, y, width, height, paint } => {
+            let p = if paint_override is .Some(po) { po } else { paint }
+            MathSceneItem.Rule { x: x + dx, y, width, height, paint: p }
+        }
+        .Line { x0, y0, x1, y1, thickness, paint } => {
+            let p = if paint_override is .Some(po) { po } else { paint }
+            MathSceneItem.Line { x0: x0 + dx, y0, x1: x1 + dx, y1, thickness, paint: p }
+        }
+        .TextRun { text, x, y, size, glyphs, ops, paint } => {
+            let shifted_ops: Vec<PathOp> = Vec.with_capacity(ops.len())
+            for op in ops {
+                match op {
+                    .MoveTo { x: px, y: py } => shifted_ops.push(PathOp.MoveTo { x: px + dx, y: py })
+                    .LineTo { x: px, y: py } => shifted_ops.push(PathOp.LineTo { x: px + dx, y: py })
+                    .QuadTo { cx, cy, x: px, y: py } => shifted_ops.push(PathOp.QuadTo { cx: cx + dx, cy, x: px + dx, y: py })
+                    .CubicTo { c1x, c1y, c2x, c2y, x: px, y: py } => shifted_ops.push(PathOp.CubicTo { c1x: c1x + dx, c1y, c2x: c2x + dx, c2y, x: px + dx, y: py })
+                    .Close => shifted_ops.push(PathOp.Close)
+                }
+            }
+            let p = if paint_override is .Some(po) { po } else { paint }
+            MathSceneItem.TextRun { text, x: x + dx, y, size, glyphs, ops: move shifted_ops, paint: p }
+        }
+    }
+}
+
+priv struct RawSceneFragment {
+    priv width: f32
+    priv height: f32
+    priv depth: f32
+    priv axis: f32
+    priv items: Vec<MathSceneItem>
+}
+
+priv fn build_padded_scene(frag: RawSceneFragment, display: bool, font_size: f32) -> MathScene {
+    let overshoot = MATH_OVERSHOOT_EM * font_size
+    let axis_em = MATH_AXIS_EM * font_size
+    let (above, below) = if display {
+        (frag.height + overshoot, frag.depth + overshoot)
+    } else {
+        let a_top = frag.height - axis_em
+        let a_bot = frag.depth + axis_em
+        let half = (if a_top > a_bot { a_top } else { a_bot }) + overshoot
+        (half + axis_em, half - axis_em)
+    }
+    MathScene {
+        width: frag.width,
+        height: above + below,
+        ascent: above,
+        descent: below,
+        axis: frag.axis,
+        baseline_y: above,
+        items: frag.items.clone(),
+    }
+}
+
+priv fn typeset_plain_fragment(
+    tex: str,
+    display: bool,
+    font_size: f32,
+    font: BMathFont,
+) -> RawSceneFragment fails { MathError } {
+    let options = if display {
+        math.tex.LayoutOptions.display(font_size)
+    } else {
+        math.tex.LayoutOptions.inline(font_size)
+    }
+    let math_box = math.tex.typeset_with(tex, options, font) catch {
+        e => fail MathError.Tex { error: e }
+    }
+    let scene = lower_math_box_to_scene(math_box, display, font_size, font) catch {
+        e => fail MathError.Font { error: e }
+    }
+    RawSceneFragment {
+        width: math_box.width,
+        height: math_box.height,
+        depth: math_box.depth,
+        axis: math_box.axis,
+        items: scene.items,
+    }
+}
+
+priv fn matches_cmd_at(s: str, at: u64, cmd: str) -> bool {
+    if at + cmd.len() > s.len() { return false }
+    for k in 0..cmd.len() {
+        if s.byte(at + k) != cmd.byte(k) { return false }
+    }
+    let after = at + cmd.len()
+    if after < s.len() {
+        let ch = s.byte(after)
+        if (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') { return false }
+    }
+    true
+}
+
+priv fn typeset_extended_fragment(
+    tex: str,
+    display: bool,
+    font_size: f32,
+    font: BMathFont,
+    depth_guard: u32,
+) -> RawSceneFragment fails { MathError } {
+    if depth_guard > 16 {
+        fail MathError.Font { error: FontError.InvalidFormat { msg: "math macro nesting exceeded" } }
+    }
+    if !tex.contains("\\color") && !tex.contains("\\cancel") && !tex.contains("\\bcancel") && !tex.contains("\\xcancel") {
+        return typeset_plain_fragment(tex, display, font_size, font)?
+    }
+
+    let acc_items: Vec<MathSceneItem> = []
+    let pen_x: f32 = 0.0
+    let max_h: f32 = 0.0
+    let max_d: f32 = 0.0
+    let axis: f32 = font.font.math.axis_height * font_size
+    let rule_thick = font.font.math.fraction_rule_thickness * font_size
+    let stroke_w = if rule_thick > 0.5 { rule_thick } else { 0.5 }
+
+    let seg_start: u64 = 0
+    let i: u64 = 0
+    let brace_depth: u64 = 0
+    while i < tex.len() {
+        let b = tex.byte(i)
+        if b == '{' {
+            brace_depth += 1
+            i += 1
+            continue
+        }
+        if b == '}' {
+            if brace_depth > 0 { brace_depth -= 1 }
+            i += 1
+            continue
+        }
+        if brace_depth == 0 && b == '\\' {
+            let is_color = matches_cmd_at(tex, i, "\\color")
+            let is_cancel = matches_cmd_at(tex, i, "\\cancel")
+            let is_bcancel = matches_cmd_at(tex, i, "\\bcancel")
+            let is_xcancel = matches_cmd_at(tex, i, "\\xcancel")
+            if is_color || is_cancel || is_bcancel || is_xcancel {
+                if i > seg_start {
+                    let prefix = tex[seg_start..i].trim()
+                    if !prefix.is_empty() {
+                        let pf = typeset_plain_fragment(prefix, display, font_size, font)?
+                        for item in move pf.items {
+                            acc_items.push(shift_scene_item(move item, pen_x, .None))
+                        }
+                        pen_x += pf.width
+                        if pf.height > max_h { max_h = pf.height }
+                        if pf.depth > max_d { max_d = pf.depth }
+                        axis = pf.axis
+                    }
+                }
+                if is_color {
+                    let g1_start = skip_ascii_ws(tex, i + 6)
+                    let .Some(g1_end) = find_braced_group(tex, g1_start) else {
+                        fail MathError.Tex { error: math.tex.Error.Parse { error: math.tex.ParseError { kind: .MissingArgument, offset: i } } }
+                    }
+                    let color_spec = tex[g1_start + 1..g1_end]
+                    let .Some(paint) = parse_math_color(color_spec) else {
+                        fail MathError.Tex { error: math.tex.Error.Parse { error: math.tex.ParseError { kind: .UnexpectedToken, offset: g1_start } } }
+                    }
+                    let g2_start = skip_ascii_ws(tex, g1_end + 1)
+                    let .Some(g2_end) = find_braced_group(tex, g2_start) else {
+                        fail MathError.Tex { error: math.tex.Error.Parse { error: math.tex.ParseError { kind: .MissingArgument, offset: g1_end } } }
+                    }
+                    let inner = tex[g2_start + 1..g2_end]
+                    let cf = typeset_extended_fragment(inner, display, font_size, font, depth_guard + 1)?
+                    for item in move cf.items {
+                        acc_items.push(shift_scene_item(move item, pen_x, .Some(paint)))
+                    }
+                    pen_x += cf.width
+                    if cf.height > max_h { max_h = cf.height }
+                    if cf.depth > max_d { max_d = cf.depth }
+                    axis = cf.axis
+                    i = g2_end + 1
+                    seg_start = i
+                    continue
+                } else {
+                    let cmd_len: u64 = if is_cancel { 7 } else { 8 }
+                    let g_start = skip_ascii_ws(tex, i + cmd_len)
+                    let .Some(g_end) = find_braced_group(tex, g_start) else {
+                        fail MathError.Tex { error: math.tex.Error.Parse { error: math.tex.ParseError { kind: .MissingArgument, offset: i } } }
+                    }
+                    let inner = tex[g_start + 1..g_end]
+                    let cf = typeset_extended_fragment(inner, display, font_size, font, depth_guard + 1)?
+                    let x0 = pen_x
+                    let x1 = pen_x + cf.width
+                    let y_bot = -cf.depth
+                    let y_top = cf.height
+                    for item in move cf.items {
+                        acc_items.push(shift_scene_item(move item, pen_x, .None))
+                    }
+                    if is_cancel || is_xcancel {
+                        acc_items.push(MathSceneItem.Line {
+                            x0,
+                            y0: y_bot,
+                            x1,
+                            y1: y_top,
+                            thickness: stroke_w,
+                            paint: .CurrentColor,
+                        })
+                    }
+                    if is_bcancel || is_xcancel {
+                        acc_items.push(MathSceneItem.Line {
+                            x0,
+                            y0: y_top,
+                            x1,
+                            y1: y_bot,
+                            thickness: stroke_w,
+                            paint: .CurrentColor,
+                        })
+                    }
+                    pen_x += cf.width
+                    if cf.height > max_h { max_h = cf.height }
+                    if cf.depth > max_d { max_d = cf.depth }
+                    axis = cf.axis
+                    i = g_end + 1
+                    seg_start = i
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+
+    if seg_start < tex.len() {
+        let tail = tex[seg_start..tex.len()].trim()
+        if !tail.is_empty() {
+            let tf = typeset_plain_fragment(tail, display, font_size, font)?
+            for item in move tf.items {
+                acc_items.push(shift_scene_item(move item, pen_x, .None))
+            }
+            pen_x += tf.width
+            if tf.height > max_h { max_h = tf.height }
+            if tf.depth > max_d { max_d = tf.depth }
+            axis = tf.axis
+        }
+    }
+
+    RawSceneFragment {
+        width: pen_x,
+        height: max_h,
+        depth: max_d,
+        axis,
+        items: acc_items,
+    }
+}
+
+/// Parses and lays out LaTeX `tex` using `BMathFont` (`has_exact_extents: true`) and lowers the
+/// resulting `MathBox` into a vector `MathScene`, supporting fractions, radicals, large stretchy
+/// delimiters, matrices, `\text{...}`, `\color{...}{...}`, and `\cancel`/`\bcancel`/`\xcancel`.
+pub fn typeset_to_scene(
+    tex: str,
+    display: bool,
+    font_size: f32,
+    font: BMathFont,
+) -> MathScene fails { MathError } {
+    let frag = typeset_extended_fragment(tex, display, font_size, font, 0)?
+    build_padded_scene(frag, display, font_size)
+}

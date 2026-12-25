@@ -1,0 +1,185 @@
+namespace bfont_shape.khmer
+
+pub const MASK_PREF: u32 = 1 << 0
+pub const MASK_BLWF: u32 = 1 << 1
+pub const MASK_ABVF: u32 = 1 << 2
+pub const MASK_PSTF: u32 = 1 << 3
+pub const MASK_CFAR: u32 = 1 << 4
+
+/// Khmer custom decomposition for split matras (matches HarfRust `khmer::decompose`).
+pub fn decompose(ab: u32) -> Option<bfont_shape.unicode.DecompPair> {
+    if ab == 0x17BE || ab == 0x17BF || ab == 0x17C0 || ab == 0x17C4 || ab == 0x17C5 {
+        return .Some(bfont_shape.unicode.DecompPair { a: 0x17C1, b: ab })
+    }
+    bfont_shape.unicode.decompose(ab)
+}
+
+/// Khmer custom composition: avoid recomposing split matras (matches HarfRust `khmer::compose`).
+pub fn compose(a: u32, b: u32) -> Option<u32> {
+    if bfont_shape.unicode.is_mark(a) { return .None }
+    bfont_shape.unicode.compose(a, b)
+}
+
+priv fn reorder_consonant_syllable(start: u64, end: u64, has_cfar: bool, mut buf: bfont_shape.buffer.Buffer) {
+    let post_mask = MASK_BLWF | MASK_ABVF | MASK_PSTF
+    for i in (start + 1)..end {
+        buf.infos[i].mask = buf.infos[i].mask | post_mask
+    }
+
+    let num_coengs: u32 = 0
+    for i in (start + 1)..end {
+        let cat = buf.infos[i].category
+        if cat == bfont_shape.indic_table.OT_H && num_coengs < 2 && i + 1 < end {
+            num_coengs += 1
+            if buf.infos[i + 1].category == bfont_shape.indic_table.OT_Ra {
+                buf.infos[i].mask = buf.infos[i].mask | MASK_PREF
+                buf.infos[i + 1].mask = buf.infos[i + 1].mask | MASK_PREF
+
+                // Move Coeng,Ro sequence to the start of the syllable
+                bfont_shape.buffer.merge_clusters(mut buf, start, i + 2)
+                bfont_shape.buffer.rotate_right(mut buf, start, i + 2, 2)
+
+                if has_cfar {
+                    for k in (i + 2)..end {
+                        buf.infos[k].mask = buf.infos[k].mask | MASK_CFAR
+                    }
+                }
+                num_coengs = 2
+            }
+        } else if cat == bfont_shape.indic_table.OT_VPre {
+            // Reorder left matra piece to the start of the syllable
+            bfont_shape.buffer.merge_clusters(mut buf, start, i + 1)
+            bfont_shape.buffer.rotate_right(mut buf, start, i + 1, 1)
+        }
+    }
+}
+
+priv fn reorder_khmer(
+    cmap: [u8],
+    sel: bfont_shape.cmap.Selection,
+    config: bfont_shape.options.ShapeConfig,
+    has_cfar: bool,
+    mut buf: bfont_shape.buffer.Buffer,
+) {
+    let _ = bfont_shape.syllabic.insert_dotted_circles(
+        cmap, sel, config, mut buf,
+        bfont_shape.syllabic.DottedCircleSpec {
+            broken_syllable_type: bfont_shape.khmer_machine.SYL_BROKEN,
+            dottedcircle_category: bfont_shape.indic_table.OT_DOTTEDCIRCLE,
+            has_repha: true, repha_category: bfont_shape.indic_table.OT_Repha,
+        },
+    )
+
+    let start: u64 = 0
+    while start < buf.infos.len() {
+        let end = bfont_shape.buffer.next_syllable(buf, start)
+        let stype = buf.infos[start].syllable & 0x0F
+        if stype == bfont_shape.khmer_machine.SYL_CONSONANT ||
+           stype == bfont_shape.khmer_machine.SYL_BROKEN {
+            reorder_consonant_syllable(start, end, has_cfar, mut buf)
+        }
+        start = end
+    }
+}
+
+/// Apply Khmer OpenType GSUB shaping (matches HarfRust `ot::shaper::khmer`).
+pub fn apply_gsub_khmer(
+    font_data: [u8],
+    face_index: u32,
+    cmap: [u8],
+    sel: bfont_shape.cmap.Selection,
+    config: bfont_shape.options.ShapeConfig,
+    vc: bfont_shape.var.Coords,
+    mut buf: bfont_shape.buffer.Buffer,
+    iso_script: u32,
+) {
+    // Setup masks (categories)
+    for info in mut buf.infos {
+        let cp_info = bfont_shape.indic_table.get_categories(info.codepoint)
+        info.category = cp_info.cat
+        info.mask = 0
+    }
+
+    let gdef_opt = bfont_shape.sfnt.find_table(font_data, face_index, bfont_shape.reader.tag('G', 'D', 'E', 'F'))
+    let empty_bytes: Vec<u8> = []
+    let gdef: [u8] = if gdef_opt is .Some(gd) { gd } else { empty_bytes.view_of() }
+    let gdef_info = if gdef_opt.is_some() { bfont_shape.ot.parse_gdef(gdef) } else { bfont_shape.ot.GdefInfo {} }
+
+    let gsub_opt = bfont_shape.sfnt.find_table(font_data, face_index, bfont_shape.reader.tag('G', 'S', 'U', 'B'))
+    if gsub_opt is .None {
+        bfont_shape.khmer_machine.find_syllables_khmer(mut buf)
+        let s: u64 = 0
+        while s < buf.infos.len() {
+            let e = bfont_shape.buffer.next_syllable(buf, s)
+            bfont_shape.syllabic.record_syllable_cut(mut buf, s, e)
+            s = e
+        }
+        reorder_khmer(cmap, sel, config, false, mut buf)
+        bfont_shape.syllabic.clear_syllables(mut buf)
+        return
+    }
+    let .Some(gsub) = gsub_opt else { return }
+    let .Some(sl_rel) = bfont_shape.reader.read_u16_be(gsub, 4) else { return }
+    let .Some(fl_rel) = bfont_shape.reader.read_u16_be(gsub, 6) else { return }
+    let .Some(ll_rel) = bfont_shape.reader.read_u16_be(gsub, 8) else { return }
+    let .Some(chosen) = bfont_shape.ot.select_script_for_iso(gsub, sl_rel.to_u64(), iso_script) else { return }
+    let script_off = chosen.off
+    let fl_off = fl_rel.to_u64()
+    let ll_off = ll_rel.to_u64()
+
+    // Stage 0: rvrn
+    let f_rvrn: Vec<bfont_shape.ot.StageFeature> = [
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('r', 'v', 'r', 'n'), req_mask: 0 },
+    ]
+    bfont_shape.ot.apply_gsub_stage_masked(gsub, ll_off, script_off, fl_off, gdef, gdef_info, config, vc, f_rvrn.view_of(), bfont_shape.ot.StageMaskMode { per_syllable: false, manual_zwnj: false, manual_zwj: false }, mut buf)
+
+    // Pause: setup_syllables + reorder_khmer
+    bfont_shape.khmer_machine.find_syllables_khmer(mut buf)
+    let s: u64 = 0
+    while s < buf.infos.len() {
+        let e = bfont_shape.buffer.next_syllable(buf, s)
+        bfont_shape.syllabic.record_syllable_cut(mut buf, s, e)
+        s = e
+    }
+    let has_cfar = bfont_shape.ot.has_exact_script_feature(
+        font_data, face_index,
+        bfont_shape.reader.tag('G', 'S', 'U', 'B'),
+        chosen.tag,
+        config,
+        bfont_shape.reader.tag('c', 'f', 'a', 'r'),
+    )
+    reorder_khmer(cmap, sel, config, has_cfar, mut buf)
+
+    // Stage 1: locl, ccmp, pref, blwf, abvf, pstf, cfar all at once (per_syllable, manual_joiners)
+    let f_basic: Vec<bfont_shape.ot.StageFeature> = [
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('l', 'o', 'c', 'l'), req_mask: 0 },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('c', 'c', 'm', 'p'), req_mask: 0 },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('p', 'r', 'e', 'f'), req_mask: MASK_PREF },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('b', 'l', 'w', 'f'), req_mask: MASK_BLWF },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('a', 'b', 'v', 'f'), req_mask: MASK_ABVF },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('p', 's', 't', 'f'), req_mask: MASK_PSTF },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('c', 'f', 'a', 'r'), req_mask: MASK_CFAR },
+    ]
+    bfont_shape.ot.apply_gsub_stage_masked(gsub, ll_off, script_off, fl_off, gdef, gdef_info, config, vc, f_basic.view_of(), bfont_shape.ot.StageMaskMode { per_syllable: true, manual_zwnj: true, manual_zwj: true }, mut buf)
+
+    // Pause: clear_syllables
+    bfont_shape.syllabic.clear_syllables(mut buf)
+
+    // Stage 2: pres, abvs, blws, psts + common features (`clig`, `rlig`, `calt`, `rclt`; `liga` disabled by override_features)
+    let f_other: Vec<bfont_shape.ot.StageFeature> = [
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('p', 'r', 'e', 's'), req_mask: 0 },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('a', 'b', 'v', 's'), req_mask: 0 },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('b', 'l', 'w', 's'), req_mask: 0 },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('p', 's', 't', 's'), req_mask: 0 },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('r', 'l', 'i', 'g'), req_mask: 0 },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('c', 'a', 'l', 't'), req_mask: 0 },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('c', 'l', 'i', 'g'), req_mask: 0 },
+        bfont_shape.ot.StageFeature { tag: bfont_shape.reader.tag('r', 'c', 'l', 't'), req_mask: 0 },
+    ]
+    for u in 0..config.features.len() {
+        if config.features[u].value != 0 {
+            f_other.push(bfont_shape.ot.StageFeature { tag: config.features[u].tag, req_mask: 0 })
+        }
+    }
+    bfont_shape.ot.apply_gsub_stage_masked(gsub, ll_off, script_off, fl_off, gdef, gdef_info, config, vc, f_other.view_of(), bfont_shape.ot.StageMaskMode { per_syllable: false, manual_zwnj: true, manual_zwj: true }, mut buf)
+}

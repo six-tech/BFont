@@ -1,0 +1,266 @@
+/// Tests for SFNT & multi-face `.ttc` metadata extraction, `name` UTF-16BE/MacRoman, `cmap` 4/12,
+/// and pure `caps: []` `FontDatabase` family/weight/style resolution & shaping facade.
+namespace bfont.tests
+
+priv fn sfnt_read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "pkg/bfont/tests/fixtures/$name"
+    if std.sys.Fs.exists(p1)? {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = "tests/fixtures/$name"
+    std.sys.Fs.read(p2)?
+}
+
+priv fn sfnt_build_minimal_macroman_font() -> Vec<u8> {
+    // Minimal valid SFNT with head, hhea, maxp, name (MacRoman platform 1 ID 1 + ID 16)
+    let b = std.bytes.Bytes.with_capacity(256)
+    // Offset table: 4 tables (head, hhea, maxp, name)
+    b.push_u32_be(0x0001_0000u32)
+    b.push_u16_be(4u16)
+    b.push_u16_be(64u16)
+    b.push_u16_be(2u16)
+    b.push_u16_be(0u16)
+
+    // Table offsets: dir ends at 12 + 4*16 = 76
+    let head_off: u32 = 76
+    let head_len: u32 = 54
+    let hhea_off: u32 = 132
+    let hhea_len: u32 = 36
+    let maxp_off: u32 = 168
+    let maxp_len: u32 = 6
+    let name_off: u32 = 176
+    // name table: 6-byte header + 2 records (24 bytes) = 30 bytes + strings ("Caf\x8E" = 4B, "Typo\x8E" = 5B) = 39 bytes
+    let name_len: u32 = 39
+
+    b.push_str("head"); b.push_u32_be(0u32); b.push_u32_be(head_off); b.push_u32_be(head_len)
+    b.push_str("hhea"); b.push_u32_be(0u32); b.push_u32_be(hhea_off); b.push_u32_be(hhea_len)
+    b.push_str("maxp"); b.push_u32_be(0u32); b.push_u32_be(maxp_off); b.push_u32_be(maxp_len)
+    b.push_str("name"); b.push_u32_be(0u32); b.push_u32_be(name_off); b.push_u32_be(name_len)
+
+    // head (54 bytes at 76)
+    for _ in 0..18u64 { b.push_byte(0u8) }
+    b.push_u16_be(1000u16) // unitsPerEm
+    for _ in 0..34u64 { b.push_byte(0u8) }
+    // 2 bytes pad to 132
+    b.push_u16_be(0u16)
+
+    // hhea (36 bytes at 132)
+    b.push_u32_be(0x0001_0000u32)
+    b.push_u16_be(800u16) // ascent
+    b.push_u16_be(65336u16) // descent = -200
+    b.push_u16_be(0u16) // lineGap
+    for _ in 0..24u64 { b.push_byte(0u8) }
+    b.push_u16_be(1u16) // numHMetrics
+
+    // maxp (6 bytes at 168)
+    b.push_u32_be(0x0001_0000u32)
+    b.push_u16_be(2u16) // numGlyphs
+    // 2 bytes pad to 176
+    b.push_u16_be(0u16)
+
+    // name (39 bytes at 176): MacRoman platform 1, encoding 0, lang 0
+    b.push_u16_be(0u16) // format 0
+    b.push_u16_be(2u16) // count = 2
+    b.push_u16_be(30u16) // stringOffset = 6 + 24
+    // Record 0: ID 1 -> "Caf\x8E" (MacRoman 0x8E = é U+00E9)
+    b.push_u16_be(1u16); b.push_u16_be(0u16); b.push_u16_be(0u16); b.push_u16_be(1u16); b.push_u16_be(4u16); b.push_u16_be(0u16)
+    // Record 1: ID 16 -> "Typo\x8E"
+    b.push_u16_be(1u16); b.push_u16_be(0u16); b.push_u16_be(0u16); b.push_u16_be(16u16); b.push_u16_be(5u16); b.push_u16_be(4u16)
+    b.push_bytes([0x43u8, 0x61u8, 0x66u8, 0x8Eu8]) // Café
+    b.push_bytes([0x54u8, 0x79u8, 0x70u8, 0x6Fu8, 0x8Eu8]) // Typoé
+
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn sfnt_build_minimal_os2_font(family_ascii: str, weight: u16, fs_selection: u16) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(384)
+    b.push_u32_be(0x0001_0000u32)
+    b.push_u16_be(5u16)
+    b.push_u16_be(64u16)
+    b.push_u16_be(2u16)
+    b.push_u16_be(16u16)
+    let dir_end: u32 = 12 + 5 * 16 // 92
+    let os2_off: u32 = dir_end
+    let head_off: u32 = os2_off + 96
+    let hhea_off: u32 = head_off + 56
+    let maxp_off: u32 = hhea_off + 36
+    let name_off: u32 = maxp_off + 8
+    let str_len = (family_ascii.len() * 2).to_u32()
+    let name_len: u32 = 18 + str_len
+
+    b.push_str("OS/2"); b.push_u32_be(0u32); b.push_u32_be(os2_off); b.push_u32_be(96u32)
+    b.push_str("head"); b.push_u32_be(0u32); b.push_u32_be(head_off); b.push_u32_be(54u32)
+    b.push_str("hhea"); b.push_u32_be(0u32); b.push_u32_be(hhea_off); b.push_u32_be(36u32)
+    b.push_str("maxp"); b.push_u32_be(0u32); b.push_u32_be(maxp_off); b.push_u32_be(6u32)
+    b.push_str("name"); b.push_u32_be(0u32); b.push_u32_be(name_off); b.push_u32_be(name_len)
+
+    // OS/2 v4 (96 bytes)
+    b.push_u16_be(4u16) // version
+    b.push_u16_be(500u16) // xAvgCharWidth
+    b.push_u16_be(weight) // usWeightClass
+    for _ in 0..56u64 { b.push_byte(0u8) }
+    b.push_u16_be(fs_selection) // offset 62
+    for _ in 0..22u64 { b.push_byte(0u8) }
+    b.push_u16_be(520u16) // sxHeight at 86
+    b.push_u16_be(720u16) // sCapHeight at 88
+    for _ in 0..6u64 { b.push_byte(0u8) }
+
+    // head (54 + 2 pad)
+    for _ in 0..18u64 { b.push_byte(0u8) }
+    b.push_u16_be(1000u16)
+    for _ in 0..36u64 { b.push_byte(0u8) }
+
+    // hhea (36)
+    b.push_u32_be(0x0001_0000u32); b.push_u16_be(800u16); b.push_u16_be(65336u16)
+    for _ in 0..26u64 { b.push_byte(0u8) }
+    b.push_u16_be(1u16)
+
+    // maxp (6 + 2 pad)
+    b.push_u32_be(0x0001_0000u32); b.push_u16_be(2u16); b.push_u16_be(0u16)
+
+    // name (Windows UTF-16BE platform 3 enc 1 lang 0x0409 ID 1)
+    b.push_u16_be(0u16); b.push_u16_be(1u16); b.push_u16_be(18u16)
+    b.push_u16_be(3u16); b.push_u16_be(1u16); b.push_u16_be(0x0409u16); b.push_u16_be(1u16)
+    b.push_u16_be(str_len.to_u16()); b.push_u16_be(0u16)
+    for i in 0..family_ascii.len() {
+        b.push_byte(0u8)
+        b.push_byte(family_ascii.byte(i))
+    }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "multi-face TTC enumerates all faces, family names, and rejects out-of-range face_index" {
+    provide { std.sys.Host } {
+        let ttc = sfnt_read_fixture("Inter-JetBrains-Multi.ttc")?
+        assert bfont.face_count(ttc.view_of())? == 2
+        let names = bfont.all_family_names(ttc.view_of())?
+        assert names.len() == 2
+        assert names[0] == "Inter"
+        assert names[1] == "JetBrains Mono"
+
+        let f0 = bfont.face_at(ttc.view_of(), 0)?
+        let f1 = bfont.face_at(ttc.view_of(), 1)?
+        assert f0.metadata.face_index == 0
+        assert f0.metadata.face_count == 2
+        assert f0.metadata.family == "Inter"
+        assert f1.metadata.face_index == 1
+        assert f1.metadata.face_count == 2
+        assert f1.metadata.family == "JetBrains Mono"
+        if f1.post is .Some(p) {
+            assert p.is_fixed_pitch
+        } else {
+            assert false
+        }
+
+        let oob: Result<bfont.FontFace, bfont.FontError> = try { bfont.face_at(ttc.view_of(), 2)? }
+        assert oob is .Err(bfont.FontError.InvalidFaceIndex { index: 2, count: 2 })
+    }
+}
+
+test "SFNT metadata extracts weight, style, metrics, and cmap 4/12 across TTF and CFF OTF" {
+    provide { std.sys.Host } {
+        let reg = sfnt_read_fixture("Inter-Regular.ttf")?
+        let bold = sfnt_read_fixture("Inter-Bold.ttf")?
+        let math_it = sfnt_read_fixture("KaTeX_Math-Italic.ttf")?
+        let stix = sfnt_read_fixture("STIXTwoMath-Regular.otf")?
+
+        let f_reg = bfont.face_at(reg.view_of(), 0)?
+        let f_bold = bfont.face_at(bold.view_of(), 0)?
+        let f_it = bfont.face_at(math_it.view_of(), 0)?
+        let f_stix = bfont.face_at(stix.view_of(), 0)?
+
+        assert f_reg.metadata.family == "Inter"
+        assert f_reg.metadata.weight == 400
+        assert f_reg.metadata.style == .Normal
+        assert f_reg.metadata.units_per_em > 0
+        assert f_reg.metadata.ascent > 0
+        assert f_reg.metadata.descent < 0
+        assert f_reg.metadata.x_height.is_some()
+        assert f_reg.metadata.cap_height.is_some()
+
+        assert f_bold.metadata.family == "Inter"
+        assert f_bold.metadata.weight == 700
+        assert f_it.metadata.family == "KaTeX_Math"
+        assert f_it.metadata.units_per_em == 1000
+
+        // Verify OS/2 Italic (0x0001) and Oblique (0x0200) flags + sxHeight/sCapHeight
+        let syn_italic = sfnt_build_minimal_os2_font("TestSans", 400u16, 0x0001u16)
+        let syn_oblique = sfnt_build_minimal_os2_font("TestSans", 600u16, 0x0200u16)
+        let mi = bfont.parse_face_metadata(syn_italic.view_of(), 0)?
+        let mo = bfont.parse_face_metadata(syn_oblique.view_of(), 0)?
+        assert mi.family == "TestSans"
+        assert mi.style == .Italic
+        assert mi.x_height == .Some(520i16)
+        assert mi.cap_height == .Some(720i16)
+        assert mo.style == .Oblique
+        assert mo.weight == 600
+
+        assert f_stix.metadata.family == "STIX Two Math"
+        assert f_stix.has_cff()
+        assert !f_stix.has_glyf()
+        // Non-BMP Mathematical Italic Small X (U+1D465) via cmap format 12
+        let g_math_x = f_stix.glyph_id(0x1D465)
+        assert g_math_x.is_some()
+        if g_math_x is .Some(gx) {
+            assert gx.id != 0
+            assert f_stix.hmetrics(gx).advance_width > 0
+        }
+    }
+}
+
+test "MacRoman name table decodes high bytes and prefers name ID 16 over ID 1" {
+    let raw = sfnt_build_minimal_macroman_font()
+    let meta = bfont.parse_face_metadata(raw.view_of(), 0)?
+    assert meta.family == "Typoé"
+    assert meta.typographic_family == .Some("Typoé")
+    assert bfont.read_name_id(raw.view_of(), 0, 1)? == .Some("Café")
+}
+
+test "FontDatabase registers multi-face TTC/WOFF2/OTF and resolves CSS generic fallbacks" {
+    provide { std.sys.Host } {
+        let db = bfont.FontDatabase.new()
+        let ttc = sfnt_read_fixture("Inter-JetBrains-Multi.ttc")?
+        let bold = sfnt_read_fixture("Inter-Bold.ttf")?
+        let pac = sfnt_read_fixture("Pacifico-Regular.woff2")?
+        let stix = sfnt_read_fixture("STIXTwoMath-Regular.otf")?
+
+        let ttc_ids = db.register_bytes(ttc.view_of())?
+        assert ttc_ids.len() == 2
+        let bold_ids = db.register_bytes(bold.view_of())?
+        assert bold_ids.len() == 1
+        let _ = db.register_bytes(pac.view_of())?
+        let _ = db.register_bytes(stix.view_of())?
+        assert db.len() == 5
+
+        // Verify 10-family CSS generic fallback chains
+        assert bfont.generic_family_fallbacks("sans-serif").len() == 10
+        assert bfont.generic_family_fallbacks("serif").len() == 10
+        assert bfont.generic_family_fallbacks("monospace").len() == 10
+        assert bfont.generic_family_fallbacks("cursive").len() == 10
+        assert bfont.generic_family_fallbacks("fantasy").len() == 10
+        assert bfont.generic_family_fallbacks("math").len() == 10
+
+        // Resolve CSS generics & weight matching
+        let sans_reg = db.resolve(["UnknownFont", "sans-serif"], 400, .Normal)
+        let sans_bold = db.resolve(["'Inter'"], 700, .Normal)
+        let mono = db.resolve(["monospace"], 400, .Normal)
+        let cursive = db.resolve(["cursive"], 400, .Normal)
+        let math_id = db.resolve(["math"], 400, .Normal)
+
+        assert sans_reg == .Some(ttc_ids[0])
+        assert sans_bold == .Some(bold_ids[0])
+        assert mono == .Some(ttc_ids[1])
+        if cursive is .Some(cid) {
+            if db.metadata(cid) is .Some(cm) { assert cm.family == "Pacifico" } else { assert false }
+        } else {
+            assert false
+        }
+        if math_id is .Some(mid) {
+            if db.metadata(mid) is .Some(mm) { assert mm.family == "STIX Two Math" } else { assert false }
+            let shaped = db.shape_text(mid, "a+b", bfont_shape.default_config())?
+            assert shaped.len() == 3
+        } else {
+            assert false
+        }
+    }
+}

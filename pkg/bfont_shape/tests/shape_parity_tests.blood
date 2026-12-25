@@ -1,0 +1,195 @@
+/// Parity and feature tests for `bfont_shape` (pure `caps: []` OpenType & AAT shaper).
+namespace bfont_shape.tests
+
+priv fn read_fixture_bytes(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "pkg/bfont/tests/fixtures/$name"
+    if std.sys.Fs.exists(p1)? {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = "../bfont/tests/fixtures/$name"
+    std.sys.Fs.read(p2)?
+}
+
+priv fn push_i32_str(mut out: std.bytes.Bytes, v: i32) {
+    out.push_i64(v.to_i64())
+}
+
+priv fn format_structured_as_hb(glyphs: [bfont_shape.ShapedGlyph]) -> str {
+    if glyphs.is_empty() { return "" }
+    let out = std.bytes.Bytes.with_capacity(glyphs.len() * 16 + 4)
+    out.push_byte('[')
+    for i in 0..glyphs.len() {
+        if i > 0 { out.push_byte('|') }
+        let g = glyphs[i]
+        out.push_u64(g.glyph_id.to_u64())
+        out.push_byte('=')
+        out.push_u64(g.cluster.to_u64())
+        if g.x_offset != 0 || g.y_offset != 0 {
+            out.push_byte('@')
+            push_i32_str(mut out, g.x_offset)
+            out.push_byte(',')
+            push_i32_str(mut out, g.y_offset)
+        }
+        out.push_byte('+')
+        push_i32_str(mut out, g.x_advance)
+        if g.y_advance != 0 {
+            out.push_byte(',')
+            push_i32_str(mut out, g.y_advance)
+        }
+    }
+    out.push_byte(']')
+    std.text.from_utf8_lossy(out.view_of())
+}
+
+test "shape_into_buffer matches serialized output on Inter Latin and kerning" {
+    provide { std.sys.Host } {
+        let data = read_fixture_bytes("Inter-Regular.ttf")?
+        let text = "AVATAR To WA Hello, World!"
+        let out: Vec<bfont_shape.ShapedGlyph> = []
+        bfont_shape.shape_into_buffer(data.view_of(), 0, bfont_shape.default_config(), text, mut out)
+        assert out.len() == text.len()
+        let formatted = format_structured_as_hb(out.view_of())
+        let cps = bfont_shape.buffer.decode_utf8_codepoints(text)
+        let expected = bfont_shape.shape.shape_bytes(data.view_of(), cps.view_of(), "--no-glyph-names")
+        assert formatted == expected
+
+        // Verify GPOS kerning actually adjusts "AV" advance compared to -kern
+        let kern_on: Vec<bfont_shape.ShapedGlyph> = []
+        let kern_off: Vec<bfont_shape.ShapedGlyph> = []
+        bfont_shape.shape_into_buffer(data.view_of(), 0, bfont_shape.parse_options("--features=+kern"), "AV", mut kern_on)
+        bfont_shape.shape_into_buffer(data.view_of(), 0, bfont_shape.parse_options("--features=-kern"), "AV", mut kern_off)
+        assert kern_on.len() == 2
+        assert kern_off.len() == 2
+        assert kern_on[0].glyph_id == kern_off[0].glyph_id
+        assert kern_on[0].x_advance < kern_off[0].x_advance
+    }
+}
+
+test "JetBrainsMono programming ligatures via GSUB calt and feature toggling" {
+    provide { std.sys.Host } {
+        let data = read_fixture_bytes("JetBrainsMono-Regular.ttf")?
+        let lig_on: Vec<bfont_shape.ShapedGlyph> = []
+        let lig_off: Vec<bfont_shape.ShapedGlyph> = []
+        bfont_shape.shape_into_buffer(data.view_of(), 0, bfont_shape.default_config(), "-> != ===", mut lig_on)
+        bfont_shape.shape_into_buffer(data.view_of(), 0, bfont_shape.parse_options("--features=-calt,-liga"), "-> != ===", mut lig_off)
+        assert lig_on.len() > 0
+        assert lig_off.len() == 9
+        // Either ligature substitutes glyph IDs or collapses glyphs while preserving total advance
+        let diff_glyphs = lig_on.len() != lig_off.len()
+        if !diff_glyphs {
+            for i in 0..lig_on.len() {
+                if lig_on[i].glyph_id != lig_off[i].glyph_id { diff_glyphs = true }
+            }
+        }
+        assert diff_glyphs
+    }
+}
+
+test "multi-face TTC shaping selects distinct faces by face_index" {
+    provide { std.sys.Host } {
+        let ttc = read_fixture_bytes("Inter-JetBrains-Multi.ttc")?
+        let g0: Vec<bfont_shape.ShapedGlyph> = []
+        let g1: Vec<bfont_shape.ShapedGlyph> = []
+        bfont_shape.shape_into_buffer(ttc.view_of(), 0, bfont_shape.default_config(), "Hello", mut g0)
+        bfont_shape.shape_into_buffer(ttc.view_of(), 1, bfont_shape.default_config(), "Hello", mut g1)
+        assert g0.len() == 5
+        assert g1.len() == 5
+        // Face 1 is monospace (all advances identical), face 0 (Inter) is proportional
+        assert g1[0].x_advance == g1[2].x_advance
+        assert g0[0].x_advance != g0[2].x_advance
+    }
+}
+
+test "CFF OTF shaping works on STIXTwoMath" {
+    provide { std.sys.Host } {
+        let otf = read_fixture_bytes("STIXTwoMath-Regular.otf")?
+        let out: Vec<bfont_shape.ShapedGlyph> = []
+        bfont_shape.shape_into_buffer(otf.view_of(), 0, bfont_shape.default_config(), "x+y=z", mut out)
+        assert out.len() == 5
+        for g in out {
+            assert g.glyph_id != 0
+            assert g.x_advance > 0
+        }
+    }
+}
+
+test "RTL direction reordering, bidi mirroring, and cached PlanCache parity" {
+    provide { std.sys.Host } {
+        let data = read_fixture_bytes("Inter-Regular.ttf")?
+        let ltr: Vec<bfont_shape.ShapedGlyph> = []
+        let rtl: Vec<bfont_shape.ShapedGlyph> = []
+        bfont_shape.shape_into_buffer(data.view_of(), 0, bfont_shape.parse_options("--direction=ltr"), "(ab)", mut ltr)
+        bfont_shape.shape_into_buffer(data.view_of(), 0, bfont_shape.parse_options("--direction=rtl"), "(ab)", mut rtl)
+        assert ltr.len() == 4
+        assert rtl.len() == 4
+        // RTL reverses visual glyph order and mirrors '(' <-> ')'
+        assert rtl[0].cluster == 3
+        assert rtl[3].cluster == 0
+        assert rtl[0].glyph_id == ltr[0].glyph_id
+        assert rtl[3].glyph_id == ltr[3].glyph_id
+        assert rtl[1].glyph_id == ltr[2].glyph_id
+        assert rtl[2].glyph_id == ltr[1].glyph_id
+
+        // Cached PlanCache produces byte-identical structured glyphs across repeated calls
+        let cache = bfont_shape.shape.PlanCache {}
+        let scratch_cps: Vec<u32> = []
+        let c1: Vec<bfont_shape.ShapedGlyph> = []
+        let c2: Vec<bfont_shape.ShapedGlyph> = []
+        let cfg = bfont_shape.default_config()
+        bfont_shape.shape_into_buffer_cached("inter", data.view_of(), 0, cfg, "Typography AV", mut scratch_cps, mut cache, mut c1)
+        bfont_shape.shape_into_buffer_cached_hit(data.view_of(), "Typography AV", mut scratch_cps, mut cache, mut c2)
+        assert c1 == c2
+    }
+}
+
+test "Arabic joining, Indic categories, and script direction classification" {
+    // Verify Unicode script & direction metadata for complex scripts
+    let arab_sc = bfont_shape.unicode.script(0x0633) // ARABIC LETTER SEEN
+    let deva_sc = bfont_shape.unicode.script(0x0915) // DEVANAGARI LETTER KA
+    let hebr_sc = bfont_shape.unicode.script(0x05D0) // HEBREW LETTER ALEF
+    assert bfont_shape.unicode.script_is_rtl(arab_sc)
+    assert bfont_shape.unicode.script_is_rtl(hebr_sc)
+    assert !bfont_shape.unicode.script_is_rtl(deva_sc)
+    assert bfont_shape.indic.is_indic_script(deva_sc)
+
+    // Verify Arabic joining state machine on "سلام" (Seen-Lam-Alef-Meem)
+    let buf = bfont_shape.buffer.Buffer {}
+    let cps: [u32; 4] = [0x0633, 0x0644, 0x0627, 0x0645]
+    for i in 0..4u64 {
+        buf.infos.push(bfont_shape.buffer.GlyphInfo {
+            glyph_id: (i + 1).to_u32(),
+            cluster: i.to_u32(),
+            codepoint: cps[i],
+        })
+    }
+    bfont_shape.arabic.compute_joining(bfont_shape.default_config(), mut buf)
+    // Seen (dual) -> INIT, Lam (dual) -> MEDI, Alef (right-joining) -> FINA, Meem (dual after right) -> ISOL
+    assert buf.infos[0].joining_action == bfont_shape.arabic.ACT_INIT
+    assert buf.infos[1].joining_action == bfont_shape.arabic.ACT_MEDI
+    assert buf.infos[2].joining_action == bfont_shape.arabic.ACT_FINA
+    assert buf.infos[3].joining_action == bfont_shape.arabic.ACT_ISOL
+
+    // Verify Devanagari Indic table categories (Ka = Consonant, Virama = Halant, I-matra = Matra Pre)
+    let ka = bfont_shape.indic_table.get_categories(0x0915)
+    let virama = bfont_shape.indic_table.get_categories(0x094D)
+    let imatra = bfont_shape.indic_table.get_categories(0x093F)
+    assert ka.cat == bfont_shape.indic_table.OT_C
+    assert virama.cat == bfont_shape.indic_table.OT_H
+    assert imatra.pos == bfont_shape.indic_table.POS_PRE_M
+}
+
+test "Arabic and Devanagari full shaping pipeline runs cleanly with RTL/LTR clusters" {
+    provide { std.sys.Host } {
+        let data = read_fixture_bytes("Inter-Regular.ttf")?
+        // Arabic UTF-8 run auto-detects RTL direction and reverses visual cluster order
+        let arab_out: Vec<bfont_shape.ShapedGlyph> = []
+        bfont_shape.shape_into_buffer(data.view_of(), 0, bfont_shape.default_config(), "سلام", mut arab_out)
+        assert arab_out.len() == 4
+        assert arab_out[0].cluster > arab_out[3].cluster
+
+        // Devanagari UTF-8 run auto-detects LTR and preserves clusters
+        let deva_out: Vec<bfont_shape.ShapedGlyph> = []
+        bfont_shape.shape_into_buffer(data.view_of(), 0, bfont_shape.default_config(), "कि", mut deva_out)
+        assert deva_out.len() == 2
+    }
+}

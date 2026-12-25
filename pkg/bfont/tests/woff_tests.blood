@@ -1,0 +1,129 @@
+/// Tests for WOFF 1.0 / WOFF 2.0 decoding, pre-decode DoS ceilings, and raw SFNT/TTC passthrough.
+namespace bfont.tests
+
+priv fn woff_read_fixture(name: str) -> Vec<u8> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let p1 = "pkg/bfont/tests/fixtures/$name"
+    if std.sys.Fs.exists(p1)? {
+        return std.sys.Fs.read(p1)?
+    }
+    let p2 = "tests/fixtures/$name"
+    std.sys.Fs.read(p2)?
+}
+
+priv fn woff_build_forged_woff1(comp_len: u32, orig_len: u32, total_sfnt: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(68)
+    b.push_str("wOFF")
+    b.push_u32_be(0x0001_0000u32) // flavor
+    b.push_u32_be(68u32) // length
+    b.push_u16_be(1u16) // numTables
+    b.push_u16_be(0u16) // reserved
+    b.push_u32_be(total_sfnt) // totalSfntSize
+    for _ in 0..24u64 { b.push_byte(0u8) }
+    b.push_str("glyf")
+    b.push_u32_be(64u32) // offset
+    b.push_u32_be(comp_len)
+    b.push_u32_be(orig_len)
+    b.push_u32_be(0u32) // origChecksum
+    b.push_bytes([0x78u8, 0x9Cu8, 0x03u8, 0x00u8])
+    std.bytes.Bytes.into_vec(move b)
+}
+
+priv fn woff_build_forged_woff2(total_sfnt: u32, total_compressed: u32) -> Vec<u8> {
+    let b = std.bytes.Bytes.with_capacity(60)
+    b.push_str("wOF2")
+    b.push_u32_be(0x0001_0000u32) // flavor
+    b.push_u32_be(60u32) // length
+    b.push_u16_be(1u16) // numTables
+    b.push_u16_be(0u16) // reserved
+    b.push_u32_be(total_sfnt)
+    b.push_u32_be(total_compressed)
+    for _ in 0..24u64 { b.push_byte(0u8) }
+    for _ in 0..12u64 { b.push_byte(0u8) }
+    std.bytes.Bytes.into_vec(move b)
+}
+
+test "WOFF1 and WOFF2 real fixtures decompress identically to SFNT" {
+    provide { std.sys.Host } {
+        let ttf = woff_read_fixture("KaTeX_Main-Regular.ttf")?
+        let w1 = woff_read_fixture("KaTeX_Main-Regular.woff")?
+        let w2 = woff_read_fixture("KaTeX_Main-Regular.woff2")?
+
+        assert !bfont.is_woff(ttf.view_of())
+        assert bfont.is_woff1(w1.view_of())
+        assert bfont.is_woff2(w2.view_of())
+
+        let m_ttf = bfont.face_at(ttf.view_of(), 0)?.metadata
+        let m_w1 = bfont.face_at(w1.view_of(), 0)?.metadata
+        let m_w2 = bfont.face_at(w2.view_of(), 0)?.metadata
+        assert m_ttf.family == m_w1.family
+        assert m_ttf.family == m_w2.family
+        assert m_ttf.num_glyphs == m_w1.num_glyphs
+        assert m_ttf.num_glyphs == m_w2.num_glyphs
+        assert m_ttf.units_per_em == m_w1.units_per_em
+        assert m_ttf.units_per_em == m_w2.units_per_em
+
+        let pac1 = woff_read_fixture("Pacifico-Regular.woff")?
+        let pac2 = woff_read_fixture("Pacifico-Regular.woff2")?
+        let mp1 = bfont.face_at(pac1.view_of(), 0)?.metadata
+        let mp2 = bfont.face_at(pac2.view_of(), 0)?.metadata
+        assert mp1.family == "Pacifico"
+        assert mp2.family == "Pacifico"
+        assert mp1.num_glyphs == mp2.num_glyphs
+    }
+}
+
+test "raw TTF, OTF, and TTC pass through decode_font_bytes unchanged" {
+    provide { std.sys.Host } {
+        let ttf = woff_read_fixture("Inter-Regular.ttf")?
+        let otf = woff_read_fixture("STIXTwoMath-Regular.otf")?
+        let ttc = woff_read_fixture("Inter-JetBrains-Multi.ttc")?
+
+        assert bfont.decode_font_bytes(ttf.view_of())? == ttf
+        assert bfont.decode_font_bytes(otf.view_of())? == otf
+        assert bfont.decode_font_bytes(ttc.view_of())? == ttc
+    }
+}
+
+test "WOFF1 pre-decode DoS ceilings reject oversized and comp_len > orig_len bombs" {
+    // Table declaring > 128 MiB must fail TableOverflow before zlib decompression
+    let huge = woff_build_forged_woff1(4u32, 0xFFFF_FFFFu32, 0xFFFF_FFFFu32)
+    let res_huge: Result<Vec<u8>, bfont.FontError> = try { bfont.decode_font_bytes(huge.view_of())? }
+    assert res_huge is .Err(bfont.FontError.TableOverflow { .. })
+
+    // Table with totalSfntSize <= 128 MiB but sum of orig_len > 128 MiB
+    let sum_bomb = woff_build_forged_woff1(4u32, 200_000_000u32, 1024u32)
+    let res_sum: Result<Vec<u8>, bfont.FontError> = try { bfont.decode_font_bytes(sum_bomb.view_of())? }
+    assert res_sum is .Err(bfont.FontError.TableOverflow { .. })
+
+    // Shared-block comp_len > orig_len bomb
+    let shared_bomb = woff_build_forged_woff1(8u32, 4u32, 44u32)
+    let res_shared: Result<Vec<u8>, bfont.FontError> = try { bfont.decode_font_bytes(shared_bomb.view_of())? }
+    assert res_shared is .Err(bfont.FontError.InvalidFormat { .. })
+
+    // Truncated WOFF1 directory
+    let res_trunc: Result<Vec<u8>, bfont.FontError> = try { bfont.decode_font_bytes(huge.view_of()[0..56])? }
+    assert res_trunc is .Err(bfont.FontError.InvalidFormat { .. })
+}
+
+test "WOFF2 pre-decode DoS ceilings reject > 128 MiB and > 100x ratio bombs" {
+    let huge2 = woff_build_forged_woff2(0xFFFF_FFFFu32, 4u32)
+    let res_huge2: Result<Vec<u8>, bfont.FontError> = try { bfont.decode_font_bytes(huge2.view_of())? }
+    assert res_huge2 is .Err(bfont.FontError.TableOverflow { .. })
+
+    // 10,000 declared bytes from 4 compressed bytes = 2500x > 100x limit
+    let ratio_bomb = woff_build_forged_woff2(10_000u32, 4u32)
+    let res_ratio: Result<Vec<u8>, bfont.FontError> = try { bfont.decode_font_bytes(ratio_bomb.view_of())? }
+    assert res_ratio is .Err(bfont.FontError.RatioExceeded { .. })
+
+    // Zero compressed stream size
+    let zero_comp = woff_build_forged_woff2(1024u32, 0u32)
+    let res_zero: Result<Vec<u8>, bfont.FontError> = try { bfont.decode_font_bytes(zero_comp.view_of())? }
+    assert res_zero is .Err(bfont.FontError.InvalidFormat { .. })
+
+    // Truncated / non-font payloads
+    let res_bad_w2: Result<Vec<u8>, bfont.FontError> = try { bfont.decode_font_bytes(b"wOF2 and nothing else")? }
+    assert res_bad_w2 is .Err(bfont.FontError.InvalidFormat { .. })
+
+    let res_garbage: Result<Vec<u8>, bfont.FontError> = try { bfont.decode_font_bytes(b"not a font")? }
+    assert res_garbage is .Err(bfont.FontError.InvalidFormat { .. })
+}
