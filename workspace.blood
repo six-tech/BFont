@@ -4,5 +4,5 @@ Workspace {
         "pkg/bfont_shape"
         "pkg/bfont"
     ]
-    toolchain: "0.0.22"
+    toolchain: "0.0.28"
 }

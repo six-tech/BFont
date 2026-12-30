@@ -178,20 +178,20 @@ impl math.tex.MathMetrics for BMathFont {
         m.font.min_connector_overlap
     }
 
-    fn vert_variant_count(m: BMathFont, glyph_id: u16) -> u64 {
-        math.tex.MathMetrics.vert_variant_count(m.font, glyph_id)
+    fn variant_count(m: BMathFont, axis: math.tex.MathMetrics.Axis, glyph_id: u16) -> u64 {
+        math.tex.MathMetrics.variant_count(m.font, axis, glyph_id)
     }
 
-    fn vert_variant(m: BMathFont, glyph_id: u16, index: u64) -> Option<math.tex.GlyphVariantRecord> {
-        math.tex.MathMetrics.vert_variant(m.font, glyph_id, index)
+    fn variant(m: BMathFont, axis: math.tex.MathMetrics.Axis, glyph_id: u16, index: u64) -> Option<math.tex.GlyphVariantRecord> {
+        math.tex.MathMetrics.variant(m.font, axis, glyph_id, index)
     }
 
-    fn vert_assembly_info(m: BMathFont, glyph_id: u16) -> Option<math.tex.AssemblyInfo> {
-        math.tex.MathMetrics.vert_assembly_info(m.font, glyph_id)
+    fn assembly_info(m: BMathFont, axis: math.tex.MathMetrics.Axis, glyph_id: u16) -> Option<math.tex.AssemblyInfo> {
+        math.tex.MathMetrics.assembly_info(m.font, axis, glyph_id)
     }
 
-    fn vert_assembly_part(m: BMathFont, glyph_id: u16, index: u64) -> Option<math.tex.GlyphPartRecord> {
-        math.tex.MathMetrics.vert_assembly_part(m.font, glyph_id, index)
+    fn assembly_part(m: BMathFont, axis: math.tex.MathMetrics.Axis, glyph_id: u16, index: u64) -> Option<math.tex.GlyphPartRecord> {
+        math.tex.MathMetrics.assembly_part(m.font, axis, glyph_id, index)
     }
 }
 
@@ -289,6 +289,9 @@ pub fn lower_math_box_to_scene(
             }
             .Rule { x, y, width, height } => {
                 items.push(MathSceneItem.Rule { x, y, width, height, paint })
+            }
+            .Line { x0, y0, x1, y1, thickness } => {
+                items.push(MathSceneItem.Line { x0, y0, x1, y1, thickness, paint })
             }
             .Text { x, y, size, byte_off, byte_len } => {
                 let sub = math_box.text_at(byte_off, byte_len) ?? ""

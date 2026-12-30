@@ -30,7 +30,7 @@ test "BMathFont implements MathMetrics with has_exact_extents=true from exact CF
 
         // Stretchy variants exist for '(' (U+0028) in STIX Two Math
         let gm_lp = math.tex.MathMetrics.glyph_metrics(mfont, 0x28u32)
-        assert math.tex.MathMetrics.vert_variant_count(mfont, gm_lp.glyph_id) > 1
+        assert math.tex.MathMetrics.variant_count(mfont, .Vertical, gm_lp.glyph_id) > 1
     }
 }
 
